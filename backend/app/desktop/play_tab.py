@@ -27,7 +27,12 @@ from PySide6.QtWidgets import (
 
 from app.config import Settings
 from app.desktop.sounds import classify_move_sound, play_sound
-from app.desktop.widgets import ChessBoardWidget, EvalBarWidget, RegionSelector
+from app.desktop.widgets import (
+    ChessBoardWidget,
+    EvalBarWidget,
+    RegionSelector,
+    stabilize_move_suggestions,
+)
 from app.desktop.worker import ScreenRegion, _mask_region
 from app.engine import EngineUnavailableError, StockfishService
 from app.vision import CalibrationError, RecognitionError, TemplateRecognizer
@@ -542,6 +547,8 @@ class SnapshotPlayWorker:
         self._engine = StockfishService(config)
         self._cancel_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
+        self._request_lock = threading.Lock()
+        self._request_seq = 0
         self._thread = threading.Thread(
             target=self._run,
             name="chessai-snapshot-play-worker",
@@ -597,6 +604,17 @@ class SnapshotPlayWorker:
             )
         )
 
+    def _next_request_generation(self) -> int:
+        with self._request_lock:
+            self._request_seq += 1
+            return self._request_seq
+
+    def _request_is_current(self, generation: object) -> bool:
+        if generation is None:
+            return True
+        with self._request_lock:
+            return int(generation) == self._request_seq
+
     def request_ai_move(
         self,
         fen: str,
@@ -604,11 +622,17 @@ class SnapshotPlayWorker:
         elo: int | None = None,
         movetime_ms: int = 350,
     ) -> None:
+        generation = self._next_request_generation()
         self.cancel_engine()
         self._commands.put(
             _SnapshotCommand(
                 "engine_move",
-                {"fen": fen, "elo": elo, "movetime_ms": movetime_ms},
+                {
+                    "fen": fen,
+                    "elo": elo,
+                    "movetime_ms": movetime_ms,
+                    "generation": generation,
+                },
             )
         )
 
@@ -619,11 +643,17 @@ class SnapshotPlayWorker:
         movetime_ms: int = 500,
         multipv: int = 3,
     ) -> None:
+        generation = self._next_request_generation()
         self.cancel_engine()
         self._commands.put(
             _SnapshotCommand(
                 "hint",
-                {"fen": fen, "movetime_ms": movetime_ms, "multipv": multipv},
+                {
+                    "fen": fen,
+                    "movetime_ms": movetime_ms,
+                    "multipv": multipv,
+                    "generation": generation,
+                },
             )
         )
 
@@ -722,6 +752,11 @@ class SnapshotPlayWorker:
                         self.signals.error.emit(str(exc))
 
                 elif command.kind in {"engine_move", "hint"}:
+                    # Bursts of clicks queue several searches. Only the newest
+                    # request may emit: painting every intermediate result is
+                    # exactly what made the arrows visibly jump on startup.
+                    if not self._request_is_current(command.payload.get("generation")):
+                        continue
                     fen: str = command.payload["fen"]
                     cancel_event = threading.Event()
                     with self._cancel_lock:
@@ -785,6 +820,9 @@ class SnapshotPlayTab(QWidget):
         self.session = SnapshotGameSession()
         self._ai_thinking = False
         self._has_snapshot = False
+        self._hint_fen: str | None = None
+        self._hint_depth = 0
+        self._hint_suggestions: list[dict[str, Any]] = []
         self._autoplay_timer = QTimer(self)
         self._autoplay_timer.setSingleShot(True)
         self._autoplay_timer.setInterval(1000)
@@ -1204,7 +1242,10 @@ class SnapshotPlayTab(QWidget):
             return
         self._worker.request_hint(
             self.session.board.fen(),
-            movetime_ms=350,
+            # 350ms barely crossed depth 12 on most machines, which is where
+            # MultiPV ranks and the brilliant label used to thrash. 800ms lets
+            # the ranking settle before the first arrows are painted.
+            movetime_ms=800,
             multipv=4,
         )
 
@@ -1268,7 +1309,13 @@ class SnapshotPlayTab(QWidget):
     def _hint_ready(self, analysis: dict[str, Any]) -> None:
         if self._is_engine_auto_active():
             return
-        if analysis.get("fen") != self.session.board.fen():
+        fen = str(analysis.get("fen") or "")
+        if fen != self.session.board.fen():
+            return
+        depth = int(analysis.get("depth") or 0)
+        # A stopped/short re-search can finish shallower than the arrow set
+        # already on screen. Keep the deeper verdict instead of flickering back.
+        if depth and fen == self._hint_fen and depth < self._hint_depth:
             return
         evaluation = analysis.get("evaluation")
         if evaluation is None:
@@ -1305,6 +1352,13 @@ class SnapshotPlayTab(QWidget):
                 used_moves.add(normalized)
             if len(legal_suggestions) >= 4:
                 break
+        legal_suggestions = stabilize_move_suggestions(
+            self._hint_suggestions, legal_suggestions
+        )
+        if depth:
+            self._hint_fen = fen
+            self._hint_depth = depth
+        self._hint_suggestions = legal_suggestions
         self.board.set_move_suggestions(legal_suggestions)
 
     def _ai_play_toggled(self, checked: bool) -> None:
@@ -1460,11 +1514,18 @@ class SnapshotPlayTab(QWidget):
         self._maybe_trigger_engine_or_hint()
 
     def _refresh_board(self) -> None:
+        current_fen = self.session.board.fen()
+        if self._hint_fen is not None and self._hint_fen != current_fen:
+            self._hint_fen = None
+            self._hint_depth = 0
+            self._hint_suggestions = []
         self.board.set_position(
             self.session.board.board_fen(),
             last_move=self.session.last_move_uci,
             best_move=None,
         )
+        if self._hint_fen == current_fen and self._hint_suggestions:
+            self.board.set_move_suggestions(self._hint_suggestions)
         self.eval_bar.set_orientation(self.session.orientation)
         self.board.set_check_square(self.session.checked_king_square())
         if self.session.queued_premove is not None:

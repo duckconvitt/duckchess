@@ -156,3 +156,63 @@ def test_rare_near_best_forcing_sacrifice_is_prioritized_over_good_moves() -> No
         ("d1d7", "good"),
     ]
 
+
+def test_forcing_capture_without_real_sacrifice_is_not_brilliant() -> None:
+    board = chess.Board("r3k3/5ppp/8/8/8/8/5PPP/R3K3 w - - 0 1")
+    quality, reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "a1a8",
+                depth=18,
+                score_type="cp",
+                value=500,
+                pv=["a1a8", "e8d7", "a8d8"],
+            ),
+            line("a1b1", depth=18, score_type="cp", value=-150, pv=["a1b1"]),
+        ],
+    )
+
+    assert quality == "best"
+    assert reason is None
+
+
+def test_shallow_search_never_labels_a_sacrifice_brilliant() -> None:
+    board = chess.Board("4k2r/8/8/8/7p/8/8/3QK3 w - - 0 1")
+    quality, reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "d1h5",
+                depth=13,
+                score_type="cp",
+                value=300,
+                pv=["d1h5", "h8h5", "e1e2"],
+            ),
+            line("d1d7", depth=13, score_type="cp", value=-50, pv=["d1d7"]),
+        ],
+    )
+
+    assert quality == "best"
+    assert reason is None
+
+
+def test_deep_unique_sacrifice_stays_brilliant() -> None:
+    board = chess.Board("4k2r/8/8/8/7p/8/8/3QK3 w - - 0 1")
+    quality, reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "d1h5",
+                depth=18,
+                score_type="cp",
+                value=300,
+                pv=["d1h5", "h8h5", "e1e2"],
+            ),
+            line("d1d7", depth=18, score_type="cp", value=-50, pv=["d1d7"]),
+        ],
+    )
+
+    assert quality == "brilliant"
+    assert reason is not None
+

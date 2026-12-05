@@ -474,6 +474,8 @@ class DesktopMainWindow(QMainWindow):
     def _clear_overlay(self) -> None:
         self._latest_suggestions = []
         self._latest_premove = None
+        self._latest_evaluation = None
+        self.eval_bar.set_evaluation(None)
         if self._overlay is not None:
             self._overlay.set_move_suggestions([])
             self._overlay.set_evaluation(None)
@@ -759,18 +761,30 @@ class DesktopMainWindow(QMainWindow):
         self._status_changed(f"Đang hiển thị {count} phương án trên bàn cờ")
 
     def _state_changed(self, position: dict[str, Any]) -> None:
+        previous_fen = str(self._position.get("fen") or "")
+        current_fen = str(position.get("fen") or "")
         self._position = position
-        current_fen = position.get("fen")
         if current_fen:
-            self._settings.setValue("game/fen", str(current_fen))
-        self._best_move = None
-        self._latest_suggestions = []
-        self._latest_premove = None
+            self._settings.setValue("game/fen", current_fen)
+        same_position = bool(current_fen) and current_fen == previous_fen
         self.board.set_position(
             str(position["board_fen"]),
             last_move=position.get("last_move"),
             best_move=None,
         )
+        if same_position:
+            # Recognition re-emits snapshots while the frame stabilizes. Reuse
+            # the verdict for the exact same FEN instead of blanking and
+            # repainting the arrows on every reconciliation pass.
+            if self._latest_suggestions:
+                self.board.set_move_suggestions(self._latest_suggestions)
+            elif self._latest_premove is not None:
+                move, reason = self._latest_premove
+                self.board.set_premove(move, reason)
+        else:
+            self._best_move = None
+            self._latest_suggestions = []
+            self._latest_premove = None
         self._sync_overlay()
         side = "Trắng" if position.get("turn") == "white" else "Đen"
         self.turn_label.setText(f"{side} đến lượt · Nước {position.get('fullmove_number', 1)}")
