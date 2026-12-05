@@ -44,6 +44,37 @@ def expand_board_fen(board_fen: str) -> list[str]:
     return result if len(result) == 64 else [""] * 64
 
 
+def stabilize_move_suggestions(
+    previous: list[dict[str, object]],
+    incoming: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Keep arrow slots stable when a re-analysis only reorders the same moves.
+
+    Stockfish can swap two near-equal MultiPV ranks between searches of the
+    same position. Repainting the whole set makes the overlay
+    visibly jump. Only the previous slot order is reused, and only when the
+    incoming list carries exactly the same moves with the same categories, so
+    genuine position or classification changes still repaint immediately.
+    """
+
+    if not previous or len(previous) != len(incoming):
+        return incoming
+
+    def key(item: dict[str, object]) -> tuple[str, str]:
+        return (str(item.get("move") or ""), str(item.get("category") or ""))
+
+    previous_keys = [key(item) for item in previous]
+    incoming_keys = [key(item) for item in incoming]
+    if not all(move for move, _category in previous_keys):
+        return incoming
+    if sorted(previous_keys) != sorted(incoming_keys):
+        return incoming
+    if previous_keys == incoming_keys:
+        return incoming
+    by_key = {key(item): item for item in incoming}
+    return [by_key[item_key] for item_key in previous_keys]
+
+
 class ChessBoardWidget(QWidget):
     square_clicked = Signal(str)
     move_dropped = Signal(str, str)
@@ -194,6 +225,7 @@ class ChessBoardWidget(QWidget):
             if len(normalized) == 4:
                 break
 
+        normalized = stabilize_move_suggestions(self._move_suggestions, normalized)
         self._move_suggestions = normalized
         self._candidate_moves = [str(item["move"]) for item in normalized]
         reasons = [
@@ -704,7 +736,10 @@ class BoardOverlayWindow(QWidget):
         self.update()
 
     def set_move_suggestions(self, suggestions: list[dict[str, object]]) -> None:
-        self._move_suggestions = list(suggestions[:4])
+        incoming = list(suggestions[:4])
+        self._move_suggestions = stabilize_move_suggestions(
+            self._move_suggestions, incoming
+        )
         self.update()
 
     def set_board_geometry(self, rect: QRect) -> None:

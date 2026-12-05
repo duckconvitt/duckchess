@@ -80,6 +80,49 @@ def test_widget_accepts_four_suggestions_and_enables_brilliant_sparkles() -> Non
     assert "Xanh dương !!" in widget.toolTip()
 
 
+def test_widget_keeps_arrow_slots_when_same_suggestions_reorder() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = ChessBoardWidget()
+    widget.set_move_suggestions(
+        [
+            {"move": "e2e4", "category": "best"},
+            {"move": "d2d4", "category": "good"},
+            {"move": "c2c4", "category": "good"},
+        ]
+    )
+    widget.set_move_suggestions(
+        [
+            {"move": "c2c4", "category": "good"},
+            {"move": "d2d4", "category": "good"},
+            {"move": "e2e4", "category": "best"},
+        ]
+    )
+    app.processEvents()
+
+    assert widget._candidate_moves == ["e2e4", "d2d4", "c2c4"]
+
+
+def test_widget_repaints_when_category_assignment_changes() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = ChessBoardWidget()
+    widget.set_move_suggestions(
+        [
+            {"move": "d2d4", "category": "best"},
+            {"move": "e2e4", "category": "good"},
+        ]
+    )
+    widget.set_move_suggestions(
+        [
+            {"move": "e2e4", "category": "best"},
+            {"move": "d2d4", "category": "good"},
+        ]
+    )
+    app.processEvents()
+
+    assert widget._candidate_moves == ["e2e4", "d2d4"]
+    assert [item["category"] for item in widget._move_suggestions] == ["best", "good"]
+
+
 def test_premove_paints_red_squares_and_arrow_until_the_position_changes() -> None:
     app = QApplication.instance() or QApplication([])
     board = ChessBoardWidget()

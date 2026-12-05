@@ -290,7 +290,10 @@ class StockfishService:
             int(lines[0].get("depth") or 0),
             int(lines[1].get("depth") or 0),
         )
-        if depth < 12:
+        # Shallow MultiPV iterations are noisy: a normal forcing reply can look
+        # decisive for one search and collapse on the next. Brilliant therefore
+        # needs a search deep enough that the ranking has settled.
+        if depth < 16:
             return "best", None
 
         top_score = cls._score_for_side_to_move(board, lines[0].get("evaluation"))
@@ -305,20 +308,14 @@ class StockfishService:
             return "brilliant", "Nước duy nhất tạo chuỗi chiếu hết bắt buộc"
 
         gap = top_score - second_score
-        decisive_swing = (
-            (top_score >= 100 and second_score <= 0)
-            or (top_score >= 0 and second_score <= -150)
-        )
+        # A mere forcing sequence (checks and recaptures that win material) is
+        # normal chess, not a brilliant move. Keep the label for a real sacrifice
+        # that keeps a decisive evaluation and a forcing continuation.
         forcing = cls._is_forcing_line(board, lines[0].get("pv") or [])
         sacrifice = cls._is_sacrifice(board, str(lines[0]["move"]))
 
-        if decisive_swing and gap >= 150 and (forcing or sacrifice):
-            reason = (
-                "Hy sinh chính xác tạo khác biệt quyết định"
-                if sacrifice
-                else "Nước duy nhất mở chuỗi bắt buộc quyết định"
-            )
-            return "brilliant", reason
+        if sacrifice and forcing and top_score >= 150 and gap >= 200:
+            return "brilliant", "Hy sinh chính xác tạo khác biệt quyết định"
         return "best", None
 
     @classmethod
@@ -359,8 +356,8 @@ class StockfishService:
                 and len(top) < 3
                 and 0 < index
                 and loss <= 35
-                and score is not None and score >= 100
-                and int(line.get("depth") or 0) >= 14
+                and score is not None and score >= 150
+                and int(line.get("depth") or 0) >= 16
                 and cls._is_sacrifice(board, move)
                 and cls._is_forcing_line(board, line.get("pv") or [])
             ):
