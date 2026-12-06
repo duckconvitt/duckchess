@@ -1334,7 +1334,7 @@ def test_sync_game_recovers_rxe4_rxc1_check_when_confidence_below_085(
                 and item.get("board_fen") == expected_board_fen
                 for item in recognized
             )
-            or any(
+            and any(
                 item.get("board_fen") == expected_board_fen for item in states
             ),
             timeout=6.0,

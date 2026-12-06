@@ -26,13 +26,15 @@ Không cần cài Python hay cấu hình phức tạp — chỉ cần 3 bước:
 2. Mở file vừa tải để cài đặt *(nếu Windows hiện thông báo bảo vệ SmartScreen, bấm **More info** → **Run anyway**)*.
 3. Mở biểu tượng **duckchess** ngoài màn hình Desktop và sử dụng ngay!
 
+> Muốn tìm phiên bản cũ hơn (v1.0.0, v1.1)? Xem toàn bộ lịch sử tại **[trang Releases](https://github.com/duckconvitt/duckchess/releases)**.
+
 ---
 
 ## Tính năng chính
 
 | Tab | Chức năng nổi bật |
 |---|---|
-| **1. Theo dõi trực tiếp** | Tự nhận diện bàn cờ 8×8 và tự thu nhỏ cửa sổ khi bấm Đồng bộ; tự học đa dạng giao diện bàn cờ / quân cờ; điều chỉnh **Realtime Elo** để học; hỗ trợ 40 khai cuộc Trắng/Đen; phân loại chính xác nước hy sinh Thiên tài (`!!`); hiển thị **Eval Bar** và mũi tên trực tiếp trên bàn cờ. |
+| **1. Theo dõi trực tiếp** | Tự nhận diện bàn cờ 8×8 và tự thu nhỏ cửa sổ khi bấm Đồng bộ; tự học đa dạng giao diện bàn cờ / quân cờ; điều chỉnh **Realtime Elo** để học; hỗ trợ 44 khai cuộc Trắng/Đen; thông báo tự động khi có phiên bản mới; phân loại chính xác nước hy sinh Thiên tài (`!!`); hiển thị **Eval Bar** và mũi tên trực tiếp trên bàn cờ. |
 | **2. Chơi từ ảnh chụp** | Chụp bàn cờ, tải ảnh hoặc dán `Ctrl+V` để tiếp tục ván đấu ngay lập tức. Hỗ trợ **Đấu với máy** (Elo 1350 / 1700 / 2200 / Max, máy tự đi + premove) và **Máy tự đánh 2 bên** (`▶` / `⏸`). |
 | **3. Học & Chiến thuật** | • **Đòn chiến thuật**: 8 chủ đề (Đòn đôi, Ghim quân, Xiên quân, Chiếu mở, Đánh lạc hướng, Chiếu hết, Hy sinh, Tàn cuộc).<br>• **100 Puzzle** (Dễ / Trung bình / Nâng cao) đã kiểm chứng bằng Stockfish, khóa tiến độ theo thứ tự, gợi ý từng bước đến đáp án và giải thích tiếng Việt. |
 
