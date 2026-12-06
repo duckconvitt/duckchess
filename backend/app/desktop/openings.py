@@ -5,6 +5,9 @@ from typing import Any
 import chess
 
 
+WARNING_OPENING_KEYS: frozenset[str] = frozenset({"alien_gambit", "bongcloud", "dog_gambit"})
+
+
 WHITE_OPENINGS: tuple[tuple[str, str], ...] = (
     ("Không (Mặc định)", ""),
     ("Italian Game (1.e4 e5 2.Nf3 Nc6 3.Bc4)", "italian"),
@@ -27,6 +30,10 @@ WHITE_OPENINGS: tuple[tuple[str, str], ...] = (
     ("Réti Opening (1.Nf3 d5 2.c4)", "reti"),
     ("King's Indian Attack (1.Nf3 ... 2.g3 3.Bg2)", "kia"),
     ("Nimzo-Larsen Attack (1.b3)", "nimzo_larsen"),
+    ("Colle System (1.d4 d5 2.Nf3 Nf6 3.e3)", "colle_system"),
+    ("⚠ Alien Gambit — Thí Mã (1.e4 c6 ... 6.Nxf7)", "alien_gambit"),
+    ("⚠ Bongcloud — Troll (1.e4 ... 2.Ke2)", "bongcloud"),
+    ("⚠ Dog Gambit — Troll (1.c3 ... 2.Na3 3.Nc2)", "dog_gambit"),
 )
 
 BLACK_OPENINGS: tuple[tuple[str, str], ...] = (
@@ -195,6 +202,36 @@ _WHITE_BOOK_LINES.update({
     "nimzo_larsen": (
         ("b2b3", "d7d5", "c1b2", "g8f6", "g1f3", "e7e6"),
         ("b2b3", "e7e5", "c1b2", "b8c6", "g1f3", "f8d6"),
+    ),
+    "colle_system": (
+        ("d2d4", "d7d5", "g1f3", "g8f6", "e2e3", "e7e6", "f1d3", "c7c5", "c2c3", "b8c6", "b1d2"),
+        ("d2d4", "g8f6", "g1f3", "d7d5", "e2e3", "c7c5", "c2c3", "b8c6", "f1d3"),
+        ("d2d4", "d7d5", "g1f3", "c7c5", "e2e3", "b8c6", "c2c3", "g8f6", "f1d3"),
+    ),
+    "alien_gambit": (
+        ("e2e4", "c7c6", "d2d4", "d7d5", "b1d2", "d5e4", "d2e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "g1f3"),
+        ("e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "g1f3"),
+    ),
+    "bongcloud": tuple(
+        ("e2e4", reply, "e1e2")
+        for reply in ("e7e5", "c7c5", "e7e6", "c7c6", "d7d5", "g8f6", "b8c6", "g7g6", "d7d6")
+    ) + (
+        ("e2e4", "e7e5", "e1e2", "b8c6", "e2e3", "g8f6", "d2d3"),
+        ("e2e4", "e7e5", "e1e2", "g8f6", "e2e3", "b8c6", "d2d3"),
+        ("e2e4", "e7e5", "e1e2", "d7d5", "e4d5", "d8d5", "e2e1"),
+    ),
+    "dog_gambit": tuple(
+        ("c2c3", reply, "b1a3")
+        for reply in ("e7e5", "d7d5", "c7c5", "e7e6", "c7c6", "g8f6", "g7g6", "d7d6", "b8c6")
+    ) + (
+        ("c2c3", "e7e5", "b1a3", "d7d5", "a3c2", "g8f6", "d2d4"),
+        ("c2c3", "e7e5", "b1a3", "g8f6", "a3c2", "b8c6", "d2d4"),
+        ("c2c3", "e7e5", "b1a3", "b8c6", "a3c2", "g8f6", "d2d4"),
+        ("c2c3", "d7d5", "b1a3", "e7e5", "a3c2", "g8f6", "d2d4"),
+        ("c2c3", "d7d5", "b1a3", "g8f6", "a3c2", "c7c5", "d2d4"),
+        ("c2c3", "c7c5", "b1a3", "b8c6", "a3c2", "g8f6", "d2d4"),
+        ("c2c3", "g8f6", "b1a3", "d7d5", "a3c2", "c7c5", "d2d4"),
+        ("c2c3", "g8f6", "b1a3", "e7e5", "a3c2", "b8c6", "d2d4"),
     ),
 })
 _BLACK_BOOK_LINES: dict[str, tuple[tuple[str, ...], ...]] = {

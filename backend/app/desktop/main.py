@@ -7,7 +7,7 @@ from typing import Any
 import chess
 import mss
 from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,7 +29,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import settings
-from app.desktop.openings import BLACK_OPENINGS, WHITE_OPENINGS, apply_opening_preference
+from app.desktop.openings import (
+    BLACK_OPENINGS,
+    WARNING_OPENING_KEYS,
+    WHITE_OPENINGS,
+    apply_opening_preference,
+)
 from app.desktop.play_tab import SnapshotPlayTab
 from app.desktop.tactics_tab import TacticsTab
 from app.desktop.updater import UpdateChecker, UpdateInfo, is_safe_release_url
@@ -463,7 +468,12 @@ class DesktopMainWindow(QMainWindow):
         white_open_caption.setObjectName("eyebrow")
         self.white_opening_combo = QComboBox()
         for label, key in WHITE_OPENINGS:
+            idx = self.white_opening_combo.count()
             self.white_opening_combo.addItem(label, key)
+            if key in WARNING_OPENING_KEYS:
+                self.white_opening_combo.setItemData(
+                    idx, QColor("#ff6b6b"), Qt.ItemDataRole.ForegroundRole
+                )
         self.white_opening_combo.setToolTip("Ưu tiên gợi ý nước đi theo khai cuộc Trắng đã chọn (mặc định: Không).")
         white_open_row.addWidget(white_open_caption)
         white_open_row.addStretch()
@@ -475,7 +485,12 @@ class DesktopMainWindow(QMainWindow):
         black_open_caption.setObjectName("eyebrow")
         self.black_opening_combo = QComboBox()
         for label, key in BLACK_OPENINGS:
+            idx = self.black_opening_combo.count()
             self.black_opening_combo.addItem(label, key)
+            if key in WARNING_OPENING_KEYS:
+                self.black_opening_combo.setItemData(
+                    idx, QColor("#ff6b6b"), Qt.ItemDataRole.ForegroundRole
+                )
         self.black_opening_combo.setToolTip("Ưu tiên gợi ý nước đi theo khai cuộc Đen đã chọn (mặc định: Không).")
         black_open_row.addWidget(black_open_caption)
         black_open_row.addStretch()
@@ -752,9 +767,19 @@ class DesktopMainWindow(QMainWindow):
         self._ensure_overlay().set_exclude_from_capture(not checked)
         self._sync_overlay()
 
-    def _opening_changed(self) -> None:
+    def _update_opening_combo_warning_style(self, combo: QComboBox) -> None:
+        if str(combo.currentData() or "") in WARNING_OPENING_KEYS:
+            combo.setStyleSheet("color: #ff6b6b; font-weight: 600;")
+        else:
+            combo.setStyleSheet("")
+
+    def _white_opening_changed(self) -> None:
         self._settings.setValue("openings/white", str(self.white_opening_combo.currentData() or ""))
+        self._update_opening_combo_warning_style(self.white_opening_combo)
+
+    def _black_opening_changed(self) -> None:
         self._settings.setValue("openings/black", str(self.black_opening_combo.currentData() or ""))
+        self._update_opening_combo_warning_style(self.black_opening_combo)
 
     def _arrow_opacity_changed(self, value: int) -> None:
         clamped = max(20, min(100, int(value)))
@@ -799,8 +824,8 @@ class DesktopMainWindow(QMainWindow):
         self._elo_debounce_timer.timeout.connect(self._apply_realtime_elo)
         self.analysis_time_combo.currentIndexChanged.connect(self._analysis_time_changed)
         self.move_count_combo.currentIndexChanged.connect(self._move_count_changed)
-        self.white_opening_combo.currentIndexChanged.connect(self._opening_changed)
-        self.black_opening_combo.currentIndexChanged.connect(self._opening_changed)
+        self.white_opening_combo.currentIndexChanged.connect(self._white_opening_changed)
+        self.black_opening_combo.currentIndexChanged.connect(self._black_opening_changed)
         self.arrow_opacity_slider.valueChanged.connect(self._arrow_opacity_changed)
         self.overlay_checkbox.toggled.connect(self._overlay_toggled)
         self.eval_bar_checkbox.toggled.connect(self._eval_bar_toggled)
@@ -1247,6 +1272,8 @@ class DesktopMainWindow(QMainWindow):
         self.black_opening_combo.blockSignals(True)
         self.black_opening_combo.setCurrentIndex(b_idx)
         self.black_opening_combo.blockSignals(False)
+        self._update_opening_combo_warning_style(self.white_opening_combo)
+        self._update_opening_combo_warning_style(self.black_opening_combo)
 
         saved_opacity = max(20, min(100, int(self._settings.value("display/arrow_opacity", 90))))
         self.arrow_opacity_slider.blockSignals(True)
