@@ -312,6 +312,114 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
         window.deleteLater()
         app.processEvents()
 
+def test_default_and_restored_window_keeps_sync_button_visible(tmp_path, monkeypatch) -> None:
+    from PySide6.QtCore import QPoint, QSettings
+    import app.desktop.main as desktop_main
+    import app.desktop.play_tab as play_tab_module
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(
+        desktop_main,
+        "QSettings",
+        lambda *_args: QSettings(str(tmp_path / "vis.ini"), QSettings.Format.IniFormat),
+    )
+
+    class StubWorker:
+        def __init__(self, _config) -> None:
+            from app.desktop.worker import DesktopWorkerSignals
+            self.signals = DesktopWorkerSignals()
+
+        def set_analysis_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_region(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reset_game(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_analysis_elo(self, *_args, **_kwargs) -> None:
+            pass
+
+        def sync_game(self, exclude_region=None) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(desktop_main, "DesktopAnalyzerWorker", StubWorker)
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+
+    # --- Part 1: fresh window (no saved geometry) ---
+    window = desktop_main.DesktopMainWindow(auto_check_updates=False)
+    try:
+        window.show()
+        app.processEvents()
+        assert window.width() >= 420, f"width {window.width()} < 420"
+        assert window.height() >= 680, f"height {window.height()} < 680"
+
+        # sync_button must be fully inside the scroll viewport
+        scroll = window.tabs.widget(0)  # QScrollArea on Live tab
+        viewport = scroll.viewport()
+        btn = window.sync_button
+        btn_bottom_in_viewport = btn.mapTo(viewport, QPoint(0, btn.height())).y()
+        assert btn_bottom_in_viewport <= viewport.height(), (
+            f"sync_button bottom ({btn_bottom_in_viewport}) exceeds viewport height "
+            f"({viewport.height()})"
+        )
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+    # --- Part 2: compact saved geometry (old 533×522) forces resize ---
+    settings_path = str(tmp_path / "vis_compact.ini")
+    compact_settings = QSettings(settings_path, QSettings.Format.IniFormat)
+
+    # Build a throwaway window just to serialise a compact geometry blob.
+    throwaway = desktop_main.DesktopMainWindow(auto_check_updates=False)
+    throwaway.resize(533, 522)
+    compact_settings.setValue("windowGeometry", throwaway.saveGeometry())
+    compact_settings.sync()
+    throwaway.close()
+    throwaway.deleteLater()
+    app.processEvents()
+
+    monkeypatch.setattr(
+        desktop_main,
+        "QSettings",
+        lambda *_args: QSettings(settings_path, QSettings.Format.IniFormat),
+    )
+    window2 = desktop_main.DesktopMainWindow(auto_check_updates=False)
+    try:
+        window2.show()
+        app.processEvents()
+        assert window2.width() >= 420, f"restored width {window2.width()} < 420"
+        assert window2.height() >= 680, f"restored height {window2.height()} < 680"
+
+        scroll2 = window2.tabs.widget(0)
+        viewport2 = scroll2.viewport()
+        btn2 = window2.sync_button
+        btn2_bottom = btn2.mapTo(viewport2, QPoint(0, btn2.height())).y()
+        assert btn2_bottom <= viewport2.height(), (
+            f"sync_button bottom ({btn2_bottom}) exceeds viewport height "
+            f"({viewport2.height()}) after restoring compact geometry"
+        )
+    finally:
+        window2.close()
+        window2.deleteLater()
+        app.processEvents()
+
 def test_sync_game_minimizes_and_always_restores_window(tmp_path, monkeypatch) -> None:
     from PySide6.QtCore import QSettings
     import app.desktop.main as desktop_main

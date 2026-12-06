@@ -204,8 +204,8 @@ class DesktopMainWindow(QMainWindow):
         if logo_path is not None:
             self.setWindowIcon(QIcon(str(logo_path)))
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumWidth(390)
-        self.resize(430, 730)
+        self.setMinimumSize(420, 680)
+        self.resize(460, 760)
         self._settings = QSettings("ChessAI", "DesktopAnalyzer")
         self._worker = DesktopAnalyzerWorker(settings)
         self._region: ScreenRegion | None = None
@@ -1259,6 +1259,11 @@ class DesktopMainWindow(QMainWindow):
         geometry = self._settings.value("windowGeometry")
         if geometry:
             self.restoreGeometry(geometry)
+        screen = QGuiApplication.primaryScreen()
+        max_h = screen.availableGeometry().height() - 40 if screen is not None else 760
+        target_min_h = min(680, max(560, max_h))
+        if self.width() < 420 or self.height() < target_min_h:
+            self.resize(max(self.width(), 460), max(self.height(), min(760, max_h)))
 
         keys = ("left", "top", "width", "height")
         values = [self._settings.value(f"region/{key}") for key in keys]
