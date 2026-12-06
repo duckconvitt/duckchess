@@ -697,6 +697,108 @@ def test_infer_opening_position_learns_zero_to_three_plies_without_calibration()
     assert TemplateRecognizer.infer_opening_position(midgame, max_plies=4) is None
 
 
+def test_infer_highlighted_squares_handles_textured_clouds_board_with_red_check_square() -> None:
+    """Textured sky/clouds board: a1+c1 olive-yellow highlight, g1 crimson check glow.
+
+    Cloud patch variance raises distances[third]/[fourth] into 15-22 range so
+    the original 2.5× ratio gate rejects the pair. The chromatic-direction
+    fallback must still return the two matching olive-yellow squares.
+    """
+
+    size = 512
+    step = size // 8
+
+    rng = np.random.default_rng(42)
+    image = np.zeros((size, size, 3), dtype=np.uint8)
+
+    # Build a sky-blue / ocean-blue sinusoidal cloud texture across all 64 tiles.
+    xs = np.arange(size, dtype=np.float32)
+    ys = np.arange(size, dtype=np.float32)
+    xg, yg = np.meshgrid(xs, ys)
+    cloud = (
+        np.sin(xg * 0.07) * np.cos(yg * 0.05) * 18.0
+        + np.sin(xg * 0.13 + 1.1) * np.cos(yg * 0.11 + 0.7) * 10.0
+        + rng.standard_normal((size, size)).astype(np.float32) * 3.0
+    )
+    for row in range(8):
+        for col in range(8):
+            is_light = (row + col) % 2 == 0
+            base_b = 200 if is_light else 140
+            base_g = 185 if is_light else 130
+            base_r = 160 if is_light else 110
+            tile = image[row * step : (row + 1) * step, col * step : (col + 1) * step]
+            cloud_tile = cloud[
+                row * step : (row + 1) * step, col * step : (col + 1) * step
+            ]
+            tile[:, :, 0] = np.clip(base_b + cloud_tile * 0.6, 0, 255).astype(np.uint8)
+            tile[:, :, 1] = np.clip(base_g + cloud_tile * 0.4, 0, 255).astype(np.uint8)
+            tile[:, :, 2] = np.clip(base_r + cloud_tile * 0.3, 0, 255).astype(np.uint8)
+
+    def paint_tile(row: int, col: int, bgr: tuple[int, int, int]) -> None:
+        tile = image[row * step : (row + 1) * step, col * step : (col + 1) * step]
+        tile[:] = bgr
+
+    # a1 → white-orientation visual index 56 (row=7, col=0); row=7, col=0
+    paint_tile(7, 0, (40, 180, 180))   # olive-yellow in BGR ≈ (40, 180, 180)
+    # c1 → visual index 58 (row=7, col=2)
+    paint_tile(7, 2, (38, 178, 182))   # same olive-yellow, slight variation
+    # g1 → visual index 62 (row=7, col=6) — crimson check glow
+    paint_tile(7, 6, (30, 20, 200))    # crimson in BGR
+
+    squares = TemplateRecognizer._split_squares(
+        cv2.resize(image, (576, 576), interpolation=cv2.INTER_AREA)
+    )
+    result = TemplateRecognizer._infer_highlighted_visual_pair(squares)
+
+    assert result is not None, "Should detect the olive-yellow pair despite cloud texture noise"
+    # a1 and c1 at 576-pixel scale: visual indices 56 and 58
+    assert set(result) == {56, 58}, (
+        f"Expected visual indices {{56, 58}} (a1, c1) but got {set(result)}"
+    )
+
+def test_reconcile_occupancy_tolerates_single_square_noise_when_disambiguated_by_highlight() -> None:
+    """1-bit occupancy noise with highlight disambiguation.
+
+    Position: 4Q3/5pk1/3b3p/3p2p1/3Pb3/1BP3Pq/1P3P1P/r1B1R1K1 w - - 2 31
+    Moves: 31. Rxe4 Rxc1+  →  4Q3/5pk1/3b3p/3p2p1/3PR3/1BP3Pq/1P3P1P/2r3K1 w - - 0 32
+
+    One noisy occupancy bit (e1 toggled) is tolerated when highlight=(a1,c1)
+    uniquely identifies the two-move sequence.
+    """
+
+    from app.game import GameState
+
+    start_fen = "4Q3/5pk1/3b3p/3p2p1/3Pb3/1BP3Pq/1P3P1P/r1B1R1K1 w - - 2 31"
+    state = GameState()
+    state.reset(start_fen)
+
+    # Apply both moves to get the target position.
+    target_board = chess.Board(start_fen)
+    target_board.push_uci("e1e4")   # 31. Rxe4
+    target_board.push_uci("a1c1")   # 31... Rxc1+
+    expected_board_fen = target_board.board_fen()
+    expected_fen = target_board.fen()
+
+    # Flip 1 noisy bit: toggle e1 in the target occupancy.
+    noisy_occupied = int(target_board.occupied) ^ int(chess.BB_G1)
+
+    result = state.reconcile_occupancy(
+        noisy_occupied,
+        highlighted_squares=(chess.A1, chess.C1),
+        max_occupancy_mismatches=1,
+        max_plies=2,
+    )
+
+    assert result.status == "advanced", (
+        f"Expected 'advanced' but got '{result.status}': {result.detail}"
+    )
+    assert result.snapshot.board_fen == expected_board_fen, (
+        f"Expected board FEN {expected_board_fen!r} but got {result.snapshot.board_fen!r}"
+    )
+    assert result.moves_san == ("Rxe4", "Rxc1+"), (
+        f"Expected moves_san ('Rxe4', 'Rxc1+') but got {result.moves_san}"
+    )
+
 def test_multi_theme_bank_remembers_and_restores_previous_theme_midgame(
     tmp_path: Path,
 ) -> None:

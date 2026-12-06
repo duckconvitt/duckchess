@@ -117,7 +117,9 @@ def test_worker_repairs_wrong_turn_from_last_move_highlights(
     board.push_uci("d7d5")
     wrong_turn_fen = board.fen().replace(" w ", " b ", 1)
     try:
-        worker.set_region(ScreenRegion(0, 0, start.shape[1], start.shape[0]))
+        worker.set_region(
+            ScreenRegion(0, 0, start.shape[1], start.shape[0])
+        )
         worker.calibrate(chess.STARTING_FEN, "white")
         wait_until(lambda: config.calibration_path.exists())
         worker.reset_game(wrong_turn_fen)
@@ -1240,6 +1242,215 @@ def test_sync_game_midgame_detects_board_fixes_reversed_orientation_and_resyncs(
         worker.close()
         app.processEvents()
 
+
+def test_sync_game_recovers_rxe4_rxc1_check_when_confidence_below_085(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Worker must resync after 31. Rxe4 Rxc1+ even when recognition.confidence
+    is below 0.85 (crimson check highlight on g1 + Clouds texture depresses it).
+    With the old code the force_resync gates would deadlock on every frame."""
+    from dataclasses import replace as dc_replace
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    start = cv2.imread(str(FIXTURE_DIR / "new_theme_start.png"))
+    assert start is not None
+
+    # Starting FEN: position just before 31. Rxe4 (White to move).
+    before_fen = "4Q3/5pk1/3b3p/3p2p1/3Pb3/1BP3Pq/1P3P1P/r1B1R1K1 w - - 2 31"
+    # After 31. Rxe4 Rxc1+: Black rook captures on c1, giving check on g1.
+    after_fen = "4Q3/5pk1/3b3p/3p2p1/3PR3/1BP3Pq/1P3P1P/2r3K1 w - - 0 32"
+    expected_board_fen = "4Q3/5pk1/3b3p/3p2p1/3PR3/1BP3Pq/1P3P1P/2r3K1"
+
+    from tests.test_recognizer import _render_illustrated_custom_theme
+
+    start_img = _render_illustrated_custom_theme(
+        chess.Board(), orientation="white"
+    )
+    after_board = chess.Board(after_fen)
+    after_frame = _render_illustrated_custom_theme(
+        after_board, orientation="white"
+    )
+    current_frame = {"image": start_img.copy()}
+
+    original_recognize = TemplateRecognizer.recognize
+
+    def low_confidence_recognize(self, image):
+        result = original_recognize(self, image)
+        # Simulate check highlight + texture reducing confidence below 0.85.
+        if result.confidence >= 0.85:
+            result = dc_replace(result, confidence=0.72)
+        return result
+
+    # Repair function: when king missing, pretend it restores the after FEN.
+    def mock_repair(self_or_frame, board_fen, occupied, white, black):
+        # Accept call as either bound or unbound depending on mock shape.
+        return expected_board_fen
+
+    monkeypatch.setattr(worker_module, "StockfishService", FakeEngine)
+    monkeypatch.setattr(TemplateRecognizer, "recognize", low_confidence_recognize)
+    monkeypatch.setattr(
+        TemplateRecognizer,
+        "repair_checked_king_board_fen",
+        mock_repair,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab",
+        staticmethod(lambda _capturer, _region: current_frame["image"].copy()),
+    )
+    config = settings.model_copy(
+        update={
+            "calibration_path": tmp_path / "calibration.npz",
+            "stable_frames": 2,
+            "stable_threshold": 1.8,
+        }
+    )
+    worker = DesktopAnalyzerWorker(config)
+    recognized: list[dict] = []
+    states: list[dict] = []
+    statuses: list[str] = []
+    worker.signals.recognition_ready.connect(recognized.append)
+    worker.signals.state_changed.connect(states.append)
+    worker.signals.status_changed.connect(statuses.append)
+
+    try:
+        worker.set_region(ScreenRegion(0, 0, start.shape[1], start.shape[0]))
+        worker.calibrate(chess.STARTING_FEN, "white")
+        wait_until(lambda: config.calibration_path.exists())
+        worker.reset_game(before_fen)
+        wait_until(lambda: states and states[-1].get("fen") == before_fen)
+
+        # Switch to the "after Rxc1+" frame and trigger resynchronization.
+        current_frame["image"] = after_frame
+        worker.retry_sync()
+
+        # The worker must resync within a reasonable window (~4 s) rather than
+        # deadlocking on the < 0.85 confidence gate.
+        wait_until(
+            lambda: any(
+                item.get("status") == "resynced"
+                and item.get("board_fen") == expected_board_fen
+                for item in recognized
+            )
+            or any(
+                item.get("board_fen") == expected_board_fen for item in states
+            ),
+            timeout=6.0,
+        )
+
+        # Confirm it did NOT stay stuck at before_fen for the entire run.
+        assert states[-1]["board_fen"] == expected_board_fen
+        assert not all(
+            item.get("fen") == before_fen for item in states
+        ), "Worker remained stuck at the pre-check FEN — anti-stuck release failed"
+
+    finally:
+        worker.close()
+        app.processEvents()
+
+def test_force_resync_auto_releases_instead_of_locking_worker_forever(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """After ~13 unreadable frames with force_resync active the anti-stuck
+    counter must release the lock and let normal tracking advance normally."""
+    from dataclasses import replace as dc_replace
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    start = cv2.imread(str(FIXTURE_DIR / "new_theme_start.png"))
+    after = cv2.imread(str(FIXTURE_DIR / "new_theme_after_e4_d5.png"))
+    assert start is not None and after is not None
+
+    read_count = {"n": 0}
+    original_recognize = TemplateRecognizer.recognize
+
+    noisy_phase = {"active": False}
+    current_frame = {"image": start.copy()}
+
+    def noisy_then_clear(self, image):
+        result = original_recognize(self, image)
+        # First 13 reads: trash confidence AND occupancy so ALL gates fail.
+        if noisy_phase["active"]:
+            read_count["n"] += 1
+            return dc_replace(result, confidence=0.10)
+        return result
+
+    original_occupancy = TemplateRecognizer.recognize_occupancy
+
+    def noisy_occupancy(self, image):
+        result = original_occupancy(self, image)
+        if noisy_phase["active"]:
+            return dc_replace(result, confidence=0.10)
+        return result
+
+    mid_noisy = cv2.imread(
+        str(FIXTURE_DIR / "long_game_after_d7_b6.png")
+    )
+    assert mid_noisy is not None
+
+    monkeypatch.setattr(worker_module, "StockfishService", FakeEngine)
+    monkeypatch.setattr(TemplateRecognizer, "recognize", noisy_then_clear)
+    monkeypatch.setattr(TemplateRecognizer, "recognize_occupancy", noisy_occupancy)
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab",
+        staticmethod(lambda _capturer, _region: current_frame["image"].copy()),
+    )
+    config = settings.model_copy(
+        update={
+            "calibration_path": tmp_path / "calibration.npz",
+            "stable_frames": 2,
+            "stable_threshold": 1.8,
+        }
+    )
+    worker = DesktopAnalyzerWorker(config)
+    recognized: list[dict] = []
+    states: list[dict] = []
+    worker.signals.recognition_ready.connect(recognized.append)
+    worker.signals.state_changed.connect(states.append)
+
+    try:
+        worker.set_region(ScreenRegion(0, 0, start.shape[1], start.shape[0]))
+        worker.calibrate(chess.STARTING_FEN, "white")
+        wait_until(lambda: config.calibration_path.exists())
+
+        worker.reset_game(
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/"
+            "RNBQKBNR b KQkq - 0 1"
+        )
+        wait_until(
+            lambda: states
+            and states[-1].get("fen")
+            == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/"
+            "RNBQKBNR b KQkq - 0 1"
+        )
+
+        # Use a non-start position so force-resync remains active while the
+        # intentionally unreadable frames accumulate.
+        current_frame["image"] = mid_noisy.copy()
+        noisy_phase["active"] = True
+        worker.retry_sync()
+        wait_until(lambda: read_count["n"] >= 12, timeout=6.0)
+
+        # Once the anti-stuck limit releases force-resync, normal tracking
+        # should accept the one-ply continuation.
+        noisy_phase["active"] = False
+        current_frame["image"] = after.copy()
+        expected = "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR"
+        wait_until(
+            lambda: any(item.get("board_fen") == expected for item in states),
+            timeout=6.0,
+        )
+
+        assert any(
+            item.get("board_fen") == expected for item in states
+        ), "Worker was permanently stuck in force_resync and never advanced"
+
+    finally:
+        worker.close()
+        app.processEvents()
 
 def test_sync_game_auto_learns_new_theme_even_after_opening_moves_played(
     tmp_path: Path,

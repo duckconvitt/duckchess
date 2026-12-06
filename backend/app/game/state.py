@@ -300,6 +300,7 @@ class GameState:
         max_piece_mismatches: int = 4,
         max_plies: int = 4,
         time_budget_ms: float | None = None,
+        max_occupancy_mismatches: int = 0,
     ) -> ReconciliationResult:
         """Advance by legal moves using only occupied versus empty squares.
 
@@ -430,7 +431,9 @@ class GameState:
                     # Selection/check coloring can occasionally masquerade as
                     # a last-move highlight. Retry without that optimization
                     # only on failure; the normal highlighted path stays fast.
-                    return self.reconcile_occupancy(
+                    # Pass max_occupancy_mismatches=0 so the unhighlighted retry
+                    # stays strict; the noisy-occupancy fallback runs below.
+                    unhighlighted_result = self.reconcile_occupancy(
                         target,
                         highlighted_squares=None,
                         observed_board_fen=observed_board_fen,
@@ -441,7 +444,130 @@ class GameState:
                             if deadline is not None
                             else None
                         ),
+                        max_occupancy_mismatches=0,
                     )
+                    if unhighlighted_result.status != "rejected":
+                        return unhighlighted_result
+
+                    # 1-bit occupancy noise fallback: when a background texture
+                    # (check glow, cloud patch) flips one occupancy square and
+                    # the last-move highlight uniquely identifies the move.
+                    if max_occupancy_mismatches > 0:
+                        # Fast path: last move already matches the highlight and
+                        # the occupancy difference is within the noise budget.
+                        occ_diff = (int(self._board.occupied) ^ target).bit_count()
+                        if self._last_move is not None and occ_diff <= max_occupancy_mismatches:
+                            try:
+                                last = chess.Move.from_uci(self._last_move)
+                                if frozenset((last.from_square, last.to_square)) == highlighted:
+                                    return ReconciliationResult(
+                                        "unchanged",
+                                        self._snapshot_unlocked(),
+                                        detail="Bố trí ô có quân ổn định (bỏ qua nhiễu nền)",
+                                    )
+                            except ValueError:
+                                pass
+
+                        # Bounded legal search accepting small occupancy noise.
+                        noise_frontier: list[
+                            tuple[chess.Board, tuple[chess.Move, ...]]
+                        ] = [(self._board.copy(stack=False), ())]
+                        noise_matches: list[
+                            tuple[chess.Board, tuple[chess.Move, ...]]
+                        ] = []
+                        for _nd in range(1, maximum + 1):
+                            noise_next: list[
+                                tuple[chess.Board, tuple[chess.Move, ...]]
+                            ] = []
+                            for parent, moves in noise_frontier:
+                                for move in parent.legal_moves:
+                                    cand = parent.copy(stack=False)
+                                    cand.push(move)
+                                    seq = (*moves, move)
+                                    last_move = seq[-1]
+                                    diff = (int(cand.occupied) ^ target).bit_count()
+                                    if (
+                                        diff <= max_occupancy_mismatches
+                                        and frozenset(
+                                            (last_move.from_square, last_move.to_square)
+                                        ) == highlighted
+                                        and bool(
+                                            target
+                                            & int(chess.BB_SQUARES[last_move.to_square])
+                                        )
+                                    ):
+                                        noise_matches.append((cand, seq))
+                                    rem = maximum - _nd
+                                    if rem > 0 and diff <= max_occupancy_mismatches + 4 * rem:
+                                        noise_next.append((cand, seq))
+                            if noise_matches:
+                                break
+                            noise_frontier = noise_next
+                            if not noise_frontier:
+                                break
+
+                        if noise_matches:
+                            # Deduplicate by chess position key.
+                            noise_positions: dict[
+                                tuple[str, bool, int, int | None],
+                                tuple[chess.Board, tuple[chess.Move, ...]],
+                            ] = {}
+                            for cand_b, cand_ms in noise_matches:
+                                key = (
+                                    cand_b.board_fen(),
+                                    cand_b.turn,
+                                    int(cand_b.castling_rights),
+                                    cand_b.ep_square,
+                                )
+                                noise_positions.setdefault(key, (cand_b, cand_ms))
+
+                            # Observed-board tiebreak when multiple positions survive.
+                            if len(noise_positions) > 1 and observed_board is not None:
+                                n_scored: list[
+                                    tuple[
+                                        int,
+                                        tuple[str, bool, int, int | None],
+                                        tuple[chess.Board, tuple[chess.Move, ...]],
+                                    ]
+                                ] = []
+                                for key, (cb, cm) in noise_positions.items():
+                                    mm = sum(
+                                        cb.piece_at(sq) != observed_board.piece_at(sq)
+                                        for sq in chess.SQUARES
+                                    )
+                                    n_scored.append((mm, key, (cb, cm)))
+                                best_mm = min(x[0] for x in n_scored)
+                                best_n = [x for x in n_scored if x[0] == best_mm]
+                                if (
+                                    len(best_n) == 1
+                                    and best_mm <= max(0, int(max_piece_mismatches))
+                                ):
+                                    _, nk, nitem = best_n[0]
+                                    noise_positions = {nk: nitem}
+
+                            if len(noise_positions) == 1:
+                                n_cand, n_moves = next(iter(noise_positions.values()))
+                                n_sans: list[str] = []
+                                for mv in n_moves:
+                                    n_sans.append(self._board.san(mv))
+                                    self._board.push(mv)
+                                self._last_move = n_moves[-1].uci()
+                                self._last_move_san = n_sans[-1]
+                                return ReconciliationResult(
+                                    "advanced",
+                                    self._snapshot_unlocked(),
+                                    move_uci=n_moves[-1].uci(),
+                                    move_san=n_sans[-1],
+                                    moves_uci=tuple(mv.uci() for mv in n_moves),
+                                    moves_san=tuple(n_sans),
+                                    detail=(
+                                        f"Đã khớp {len(n_moves)} nước bằng vị trí ô có quân"
+                                        " (bỏ qua nhiễu nền)"
+                                    ),
+                                )
+
+                    return unhighlighted_result
+
                 return ReconciliationResult(
                     "rejected",
                     self._snapshot_unlocked(),

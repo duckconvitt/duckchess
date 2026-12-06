@@ -242,9 +242,16 @@ class DesktopMainWindow(QMainWindow):
         self._latest_evaluation: dict[str, object] | None = None
         self._current_orientation: str = "white"
         self._minimized_for_sync = False
+        self._restore_visible_after_sync = False
         self._elo_debounce_timer = QTimer(self)
         self._elo_debounce_timer.setSingleShot(True)
         self._elo_debounce_timer.setInterval(120)
+        self._sync_dispatch_timer = QTimer(self)
+        self._sync_dispatch_timer.setSingleShot(True)
+        self._sync_dispatch_timer.timeout.connect(self._dispatch_sync_game)
+        self._sync_restore_timer = QTimer(self)
+        self._sync_restore_timer.setSingleShot(True)
+        self._sync_restore_timer.timeout.connect(self._restore_from_sync_minimize)
 
         self._build_ui()
         self._connect_signals()
@@ -830,13 +837,16 @@ class DesktopMainWindow(QMainWindow):
         self._clear_overlay()
         if self._settings_dialog is not None and self._settings_dialog.isVisible():
             self._settings_dialog.hide()
-        self._minimized_for_sync = True
         was_visible = self.isVisible() and not self.isMinimized()
+        self._minimized_for_sync = True
+        self._restore_visible_after_sync = was_visible
         self.showMinimized()
         if was_visible:
-            QTimer.singleShot(240, self._dispatch_sync_game)
+            self._sync_dispatch_timer.start(240)
+            self._sync_restore_timer.start(1400)
         else:
             self._dispatch_sync_game()
+            self._sync_restore_timer.start(1200)
 
     def _dispatch_sync_game(self) -> None:
         exclude = (
@@ -845,6 +855,17 @@ class DesktopMainWindow(QMainWindow):
             else self._to_physical_region(self.frameGeometry())
         )
         self._worker.sync_game(exclude_region=exclude)
+
+    def _restore_from_sync_minimize(self) -> None:
+        self._sync_restore_timer.stop()
+        if not self._minimized_for_sync:
+            return
+        should_show = self._restore_visible_after_sync or self.isMinimized()
+        self._minimized_for_sync = False
+        self._restore_visible_after_sync = False
+        if should_show:
+            self.showNormal()
+            self.raise_()
 
     def _region_detected(self, left: int, top: int, width: int, height: int) -> None:
         self._region = ScreenRegion(left, top, width, height)
@@ -855,6 +876,7 @@ class DesktopMainWindow(QMainWindow):
         logical_rect = self._to_logical_rect(self._region)
         if self._overlay is not None:
             self._overlay.set_board_geometry(logical_rect)
+        self._restore_from_sync_minimize()
         if not self.isMinimized():
             win_phys = self._to_physical_region(self.frameGeometry())
             overlaps = not (
@@ -1079,8 +1101,8 @@ class DesktopMainWindow(QMainWindow):
     def _recognition_ready(self, result: dict[str, Any]) -> None:
         confidence = float(result.get("confidence", 0)) * 100
         status = result.get("status")
-        if status in {"advanced", "reset", "resynced", "unchanged"}:
-            self._minimized_for_sync = False
+        if status in {"advanced", "reset", "resynced", "unchanged", "desynced"}:
+            self._restore_from_sync_minimize()
 
         if status == "advanced":
             sans = result.get("sans") or []
@@ -1121,7 +1143,7 @@ class DesktopMainWindow(QMainWindow):
         calibrated_orientation = str(metadata.get("orientation") or self._orientation())
         self._sync_orientation_ui(calibrated_orientation)
         self._calibrated = True
-        self._minimized_for_sync = False
+        self._restore_from_sync_minimize()
         message = f"Hiệu chỉnh thành công · tự kiểm tra {confidence:.1f}%"
         if metadata.get("orientation_corrected"):
             direction = "Trắng ở dưới" if calibrated_orientation == "white" else "Đen ở dưới"
@@ -1137,11 +1159,7 @@ class DesktopMainWindow(QMainWindow):
         self.status_label.style().polish(self.status_label)
 
     def _show_error(self, message: str) -> None:
-        if self._minimized_for_sync:
-            self._minimized_for_sync = False
-            if self.isMinimized():
-                self.showNormal()
-                self.raise_()
+        self._restore_from_sync_minimize()
         self.status_label.setProperty("error", True)
         self.status_label.setText(message)
         self.status_label.style().unpolish(self.status_label)
@@ -1265,6 +1283,8 @@ class DesktopMainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._settings.setValue("windowGeometry", self.saveGeometry())
+        self._sync_dispatch_timer.stop()
+        self._sync_restore_timer.stop()
         self._update_timer.stop()
         self._update_checker.close()
         if self._update_dialog is not None:

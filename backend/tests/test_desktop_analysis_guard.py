@@ -311,3 +311,97 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
         window.close()
         window.deleteLater()
         app.processEvents()
+
+def test_sync_game_minimizes_and_always_restores_window(tmp_path, monkeypatch) -> None:
+    from PySide6.QtCore import QSettings
+    import app.desktop.main as desktop_main
+    import app.desktop.play_tab as play_tab_module
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(
+        desktop_main,
+        "QSettings",
+        lambda *_args: QSettings(str(tmp_path / "ui2.ini"), QSettings.Format.IniFormat),
+    )
+
+    class StubWorker:
+        def __init__(self, _config) -> None:
+            from app.desktop.worker import DesktopWorkerSignals
+            self.signals = DesktopWorkerSignals()
+            self.sync_calls: list[object] = []
+
+        def set_analysis_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_region(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reset_game(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_analysis_elo(self, *_args, **_kwargs) -> None:
+            pass
+
+        def sync_game(self, exclude_region=None) -> None:
+            self.sync_calls.append(exclude_region)
+
+        def close(self) -> None:
+            pass
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(desktop_main, "DesktopAnalyzerWorker", StubWorker)
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+    window = desktop_main.DesktopMainWindow()
+    try:
+        monkeypatch.setattr(window, "isVisible", lambda: True)
+        minimize_calls: list[bool] = []
+        monkeypatch.setattr(window, "showMinimized", lambda: minimize_calls.append(True))
+        normal_calls: list[bool] = []
+        monkeypatch.setattr(window, "showNormal", lambda: normal_calls.append(True))
+        raise_calls: list[bool] = []
+        monkeypatch.setattr(window, "raise_", lambda: raise_calls.append(True))
+
+        window.sync_button.click()
+
+        assert minimize_calls == [True]
+        assert window._minimized_for_sync is True
+        assert window._sync_dispatch_timer.isActive()
+        assert window._sync_restore_timer.isActive()
+
+        window._region_detected(100, 100, 400, 400)
+
+        assert normal_calls == [True]
+        assert raise_calls.count(True) >= 1
+        assert window._minimized_for_sync is False
+        assert not window._sync_restore_timer.isActive()
+
+        # A second restore trigger must not call showNormal/raise_ again.
+        window._recognition_ready({"status": "resynced", "confidence": 0.92})
+        assert normal_calls == [True]
+
+        # Simulate another sync cycle, this time resolved via the watchdog timer.
+        window.sync_button.click()
+        assert window._sync_restore_timer.isActive()
+        window._restore_from_sync_minimize()
+        assert normal_calls == [True, True]
+        assert window._minimized_for_sync is False
+
+        # And via _show_error when no board is ever found.
+        window.sync_button.click()
+        assert window._minimized_for_sync is True
+        window._show_error("Không tìm thấy bàn cờ")
+        assert normal_calls == [True, True, True]
+        assert window._minimized_for_sync is False
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()

@@ -669,6 +669,78 @@ class TemplateRecognizer:
             square_confidences=tuple(float(val) for val in confidences_arr),
         )
 
+    def repair_checked_king_board_fen(
+        self,
+        image: np.ndarray,
+        board_fen: str,
+        occupied: int,
+        white: int,
+        black: int,
+    ) -> str:
+        """Re-insert a king that the piece classifier missed due to a check highlight.
+
+        When a site paints the king's square with a bright red/orange check glow
+        the local-contrast signature drifts away from the calibration prototype
+        and the square may be classified as an empty square or as a pawn.  This
+        method is called after :meth:`recognize` and uses the independent
+        occupancy + piece-colour bitboards (which are check-glow immune) to find
+        the most likely square for the missing king.
+
+        Returns the original ``board_fen`` unchanged when both kings are already
+        present or when the recognizer is not calibrated.
+        """
+
+        if not self.calibrated:
+            return board_fen
+        try:
+            board = chess.Board(f"{board_fen} w - - 0 1")
+        except ValueError:
+            return board_fen
+
+        white_kings = len(board.pieces(chess.KING, chess.WHITE))
+        black_kings = len(board.pieces(chess.KING, chess.BLACK))
+        if white_kings == 1 and black_kings == 1:
+            return board_fen
+
+        _entry, proto_labels, min_d, class_masks = self._compute_prototype_distances(image)
+
+        for color_side, king_label, army_bb in (
+            (chess.WHITE, "K", white),
+            (chess.BLACK, "k", black),
+        ):
+            if len(board.pieces(chess.KING, color_side)) != 0:
+                continue
+            if king_label not in proto_labels:
+                continue
+            king_ci = proto_labels.index(king_label)
+            king_mask = class_masks[king_ci]
+            candidates: list[tuple[float, int]] = []
+            for v_idx in range(64):
+                sq = self._visual_index_to_square(v_idx, self._orientation)
+                sq_bb = int(chess.BB_SQUARES[sq])
+                # Square must be visually occupied.
+                if not (int(occupied) & sq_bb):
+                    continue
+                # Never place a king on the opponent's king square.
+                existing = board.piece_at(sq)
+                if existing is not None and existing.piece_type == chess.KING:
+                    continue
+                # Must belong to this army, or be plausibly unassigned.
+                if not (
+                    bool(int(army_bb) & sq_bb)
+                    or (existing is not None and existing.color == color_side)
+                    or existing is None
+                ):
+                    continue
+                dist = float(min_d[v_idx, king_mask].min())
+                candidates.append((dist, sq))
+
+            if candidates:
+                best_sq = min(candidates)[1]
+                board.set_piece_at(best_sq, chess.Piece.from_symbol(king_label))
+
+        return board.board_fen()
+
     def recognize_piece_colors(self, image: np.ndarray) -> PieceColorRecognition:
         """Classify squares as white piece, black piece or empty.
 
@@ -1244,9 +1316,45 @@ class TemplateRecognizer:
 
         ranked = np.argsort(distances)[::-1]
         first, second, third, fourth = (int(ranked[index]) for index in range(4))
+
+        # Tier 1: strong unambiguous 2-square highlight (original threshold).
         if distances[second] >= 25.0 and distances[second] >= max(1.0, distances[third]) * 2.5:
             return (first, second)
-        if distances[third] >= 25.0 and distances[third] >= max(1.0, distances[fourth]) * 2.5:
+
+        # Tier 2: textured-board 2-square fallback (Chess.com Sky/Clouds etc.).
+        # Cloud patches raise distances[third]/[fourth] into the 15-22 range, so
+        # we need a lower ratio gate but verify the two candidates share the same
+        # chromatic direction and similar magnitude.
+        if distances[second] >= 18.0 and distances[second] >= max(1.0, distances[third]) * 1.50:
+            cos_01 = float(np.dot(deltas[first], deltas[second])) / (
+                float(distances[first] * distances[second]) + 1e-8
+            )
+            mag_ratio_01 = min(float(distances[first]), float(distances[second])) / max(
+                float(distances[first]), float(distances[second]), 1e-8
+            )
+            if distances[third] > 8.0:
+                cos_third = max(
+                    float(np.dot(deltas[first], deltas[third])) / (
+                        float(distances[first] * distances[third]) + 1e-8
+                    ),
+                    float(np.dot(deltas[second], deltas[third])) / (
+                        float(distances[second] * distances[third]) + 1e-8
+                    ),
+                )
+            else:
+                cos_third = 0.0
+            if (
+                cos_01 >= 0.85
+                and mag_ratio_01 >= 0.55
+                and (
+                    distances[second] >= max(1.0, distances[third]) * 1.85
+                    or cos_third < 0.70
+                )
+            ):
+                return (first, second)
+
+        # Tier 3: 3-square check-glow block (lowered entry for textured boards).
+        if distances[third] >= 18.0 and distances[third] >= max(1.0, distances[fourth]) * 1.45:
             # A check highlight adds a 3rd tinted square (typically red/orange)
             # alongside the two same-tinted last-move squares. Recover the
             # matching pair if two share color direction & magnitude and the
@@ -1270,7 +1378,7 @@ class TemplateRecognizer:
                 mag_ratio = min(float(distances[a_idx]), float(distances[b_idx])) / max(
                     float(distances[a_idx]), float(distances[b_idx]), 1e-8
                 )
-                if cos_ab >= 0.85 and mag_ratio >= 0.55 and max(cos_ac, cos_bc) < 0.65:
+                if cos_ab >= 0.84 and mag_ratio >= 0.52 and max(cos_ac, cos_bc) < 0.65:
                     matching_pairs.append((a_idx, b_idx))
             if len(matching_pairs) == 1:
                 return matching_pairs[0]

@@ -271,6 +271,7 @@ class DesktopAnalyzerWorker:
         last_digest: str | None = None
         next_capture = 0.0
         force_resync_requested = False
+        force_resync_wait_reads = 0
         manual_resync_key: tuple[object, ...] | None = None
         manual_resync_count = 0
         automatic_resync_key: tuple[object, ...] | None = None
@@ -286,7 +287,7 @@ class DesktopAnalyzerWorker:
 
         def reset_filter(*, clear_force_resync: bool = True) -> None:
             nonlocal candidate_gray, candidate_frame, stable_count, last_digest
-            nonlocal force_resync_requested
+            nonlocal force_resync_requested, force_resync_wait_reads
             nonlocal manual_resync_key, manual_resync_count
             nonlocal automatic_resync_key, automatic_resync_count
             nonlocal failed_legal_sync_key, verified_fen
@@ -302,6 +303,7 @@ class DesktopAnalyzerWorker:
             verified_fen = None
             if clear_force_resync:
                 force_resync_requested = False
+                force_resync_wait_reads = 0
 
         def extract_board_frame(
             frame: np.ndarray,
@@ -532,6 +534,7 @@ class DesktopAnalyzerWorker:
                                 # missed and the saved game history no longer
                                 # has a legal path to the board on screen.
                                 force_resync_requested = True
+                                force_resync_wait_reads = 0
                                 next_capture = 0.0
                                 self.signals.running_changed.emit(True)
                                 self.signals.status_changed.emit(
@@ -780,6 +783,7 @@ class DesktopAnalyzerWorker:
                                 reset_filter()
                                 cancel_analysis()
                                 force_resync_requested = True
+                                force_resync_wait_reads = 0
                                 next_capture = 0.0
                                 self.signals.running_changed.emit(True)
                                 self.signals.status_changed.emit(
@@ -879,8 +883,38 @@ class DesktopAnalyzerWorker:
                                 or not colors_are_start
                             )
                             if not should_reset_start:
+                                # --- Checked-king repair ---
+                                # When a check highlight obscures the king's
+                                # square the piece classifier may lose the king
+                                # entirely. Repair the FEN before every
+                                # plausibility and reconciliation decision so
+                                # the missing-king position is never committed.
+                                effective_board_fen = recognition.board_fen
+                                _obs_check = chess.Board(
+                                    f"{effective_board_fen} w - - 0 1"
+                                )
+                                if (
+                                    len(_obs_check.pieces(chess.KING, chess.WHITE)) == 0
+                                    or len(_obs_check.pieces(chess.KING, chess.BLACK)) == 0
+                                ) and occupancy.confidence >= 0.55:
+                                    repair_fn = getattr(
+                                        recognizer,
+                                        "repair_checked_king_board_fen",
+                                        None,
+                                    )
+                                    if callable(repair_fn):
+                                        repaired = repair_fn(
+                                            candidate_frame,
+                                            effective_board_fen,
+                                            occupancy.occupied,
+                                            piece_colors.white,
+                                            piece_colors.black,
+                                        )
+                                        if repaired != effective_board_fen:
+                                            effective_board_fen = repaired
+
                                 observed_board = chess.Board(
-                                    f"{recognition.board_fen} w - - 0 1"
+                                    f"{effective_board_fen} w - - 0 1"
                                 )
                                 plausible_board = (
                                     len(observed_board.pieces(chess.KING, chess.WHITE)) == 1
@@ -918,7 +952,7 @@ class DesktopAnalyzerWorker:
                                 if highlighted_move is None:
                                     highlighted_move = recognizer.infer_highlighted_move(
                                         candidate_frame,
-                                        recognition.board_fen,
+                                        effective_board_fen,
                                     )
 
                         # Opening detection is independent of piece classes.
@@ -1005,213 +1039,292 @@ class DesktopAnalyzerWorker:
                         # "Đồng bộ lại" button could remain stuck until a few
                         # more moves happened to create a matchable path.
                         if force_resync_requested:
-                            required_confidence = max(
-                                0.85,
-                                self.config.min_recognition_confidence,
-                            )
+                            # ── Step 1: Run legal catch-up FIRST ──────────────
+                            # Try this before ANY strict confidence / color gates
+                            # so a check highlight (or textured board) that lowers
+                            # recognition.confidence does not permanently deadlock.
+                            _occ_bits = int(occupancy.occupied).bit_count()
+                            if occupancy.confidence >= 0.55 and 2 <= _occ_bits <= 32:
+                                legal_sync_key = (
+                                    game.snapshot().fen,
+                                    effective_board_fen,
+                                    int(occupancy.occupied),
+                                    highlighted_squares,
+                                )
+                                if not (
+                                    manual_resync_count > 0
+                                    and legal_sync_key == failed_legal_sync_key
+                                ):
+                                    # First preserve identities via exact placement
+                                    # when the board is visually plausible.
+                                    if plausible_board:
+                                        legal_sync = game.reconcile_piece_placement(
+                                            effective_board_fen,
+                                            max_square_mismatches=(
+                                                1 if highlighted_squares else 0
+                                            ),
+                                            highlighted_squares=highlighted_squares,
+                                            max_plies=3,
+                                        )
+                                    else:
+                                        legal_sync = None
+                                    if (
+                                        legal_sync is None
+                                        or legal_sync.status
+                                        not in {"advanced", "unchanged"}
+                                    ):
+                                        legal_sync = game.reconcile_occupancy(
+                                            occupancy.occupied,
+                                            highlighted_squares=highlighted_squares,
+                                            observed_board_fen=effective_board_fen,
+                                            max_plies=4,
+                                            time_budget_ms=250,
+                                        )
+                                    if (
+                                        legal_sync.status
+                                        not in {"advanced", "unchanged"}
+                                        and highlighted_squares is not None
+                                    ):
+                                        legal_sync = game.reconcile_occupancy(
+                                            occupancy.occupied,
+                                            highlighted_squares=highlighted_squares,
+                                            observed_board_fen=effective_board_fen,
+                                            max_occupancy_mismatches=0,
+                                            max_plies=4,
+                                            time_budget_ms=250,
+                                        )
+                                    exact_now_matches = bool(
+                                        legal_sync is not None
+                                        and plausible_board
+                                        and legal_sync.snapshot.board_fen
+                                        == effective_board_fen
+                                    )
+                                    if legal_sync is not None and (
+                                        legal_sync.status == "advanced"
+                                        or (
+                                            legal_sync.status == "unchanged"
+                                            and exact_now_matches
+                                        )
+                                    ):
+                                        snapshot = legal_sync.snapshot
+                                        reset_filter()
+                                        self.signals.recognition_ready.emit(
+                                            {
+                                                "status": "resynced",
+                                                "confidence": max(
+                                                    recognition.confidence,
+                                                    occupancy.confidence,
+                                                ),
+                                                "board_fen": snapshot.board_fen,
+                                                "move": legal_sync.move_uci,
+                                                "san": legal_sync.move_san,
+                                                "moves": list(legal_sync.moves_uci),
+                                                "sans": list(legal_sync.moves_san),
+                                                "detail": "Đã đồng bộ bằng chuỗi nước hợp lệ",
+                                            }
+                                        )
+                                        self.signals.state_changed.emit(
+                                            snapshot.to_dict()
+                                        )
+                                        analyze(frame_verified=True)
+                                        continue
+                                    failed_legal_sync_key = legal_sync_key
+
+                            # ── Step 2: Two-tier full-board replacement ────────
+                            # Counts each stable read that failed legal catch-up,
+                            # and relaxes gates after 5 reads to handle textured /
+                            # check-highlighted boards. After 12 failed reads the
+                            # lock is broken entirely so normal tracking resumes.
+                            force_resync_wait_reads += 1
+
+                            if force_resync_wait_reads <= 4:
+                                req_conf = max(
+                                    0.85, self.config.min_recognition_confidence
+                                )
+                                occ_ok = (
+                                    occupancy.confidence >= 0.80
+                                    and int(occupancy.occupied)
+                                    == int(observed_board.occupied)
+                                )
+                                colors_ok = piece_colors_agree
+                                needed_stable_reads = 3
+                            else:
+                                # Tier 2: relaxed gates for textured boards and
+                                # check highlights that depress confidence.
+                                req_conf = 0.60
+                                occ_ok = (
+                                    occupancy.confidence >= 0.65
+                                    and (
+                                        int(occupancy.occupied)
+                                        ^ int(observed_board.occupied)
+                                    ).bit_count()
+                                    <= 2
+                                )
+                                colors_ok = (
+                                    piece_colors.confidence >= 0.65
+                                    and (
+                                        int(piece_colors.white)
+                                        ^ int(
+                                            observed_board.occupied_co[chess.WHITE]
+                                        )
+                                    ).bit_count()
+                                    <= 2
+                                    and (
+                                        int(piece_colors.black)
+                                        ^ int(
+                                            observed_board.occupied_co[chess.BLACK]
+                                        )
+                                    ).bit_count()
+                                    <= 2
+                                )
+                                needed_stable_reads = 2
+
+                            # Evaluate gates; on failure either emit a waiting
+                            # status or release the lock after 12 reads.
+                            gate_failed = False
                             if not plausible_board:
                                 self.signals.status_changed.emit(
                                     "Đồng bộ lại đang chờ nhìn thấy đủ bàn cờ…"
                                 )
-                                continue
-                            if recognition.confidence < required_confidence:
+                                gate_failed = True
+                            elif recognition.confidence < req_conf:
                                 self.signals.status_changed.emit(
                                     "Đồng bộ lại đang chờ ảnh rõ hơn "
                                     f"({recognition.confidence * 100:.1f}%)…"
                                 )
-                                continue
-                            if (
-                                occupancy.confidence < 0.80
-                                or int(occupancy.occupied)
-                                != int(observed_board.occupied)
-                            ):
+                                gate_failed = True
+                            elif not occ_ok:
                                 self.signals.status_changed.emit(
                                     "Đồng bộ lại đang xác minh các ô có quân…"
                                 )
-                                continue
-                            if not piece_colors_agree:
+                                gate_failed = True
+                            elif not colors_ok:
                                 self.signals.status_changed.emit(
                                     "Đồng bộ lại đang xác minh màu quân…"
                                 )
-                                continue
+                                gate_failed = True
 
-                            highlighted = highlighted_move
-                            current_turn = (
-                                chess.WHITE
-                                if game.snapshot().turn == "white"
-                                else chess.BLACK
-                            )
-                            if highlighted is not None:
-                                last_move_uci, moved_color = highlighted
-                                turn_candidates = ((not moved_color, last_move_uci),)
-                            else:
-                                # Without a last-move highlight, preserve the
-                                # known turn first.  Trying the opposite turn
-                                # only helps positions where python-chess can
-                                # prove the first choice is impossible.
-                                turn_candidates = (
-                                    (current_turn, None),
-                                    (not current_turn, None),
-                                )
+                            if gate_failed:
+                                if force_resync_wait_reads >= 12:
+                                    # Anti-stuck release: abandon force-resync
+                                    # so normal tracking can take over.
+                                    force_resync_requested = False
+                                    force_resync_wait_reads = 0
+                                    manual_resync_key = None
+                                    manual_resync_count = 0
+                                    # Fall through to normal tracking below.
+                                else:
+                                    continue
 
-                            legal_sync_key = (
-                                game.snapshot().fen,
-                                recognition.board_fen,
-                                int(occupancy.occupied),
-                                highlighted_squares,
-                            )
-                            if (
-                                manual_resync_count > 0
-                                and legal_sync_key == failed_legal_sync_key
-                            ):
-                                legal_sync = None
-                            else:
-                                # First preserve the known identities, colors,
-                                # castling rights and move number whenever the live
-                                # board is still reachable through legal moves.
-                                exact_sync = game.reconcile_piece_placement(
-                                    recognition.board_fen,
-                                    max_square_mismatches=0,
-                                    highlighted_squares=highlighted_squares,
-                                    max_plies=2,
+                            if not gate_failed:
+                                # All gates passed — build turn candidates.
+                                highlighted = highlighted_move
+                                current_turn = (
+                                    chess.WHITE
+                                    if game.snapshot().turn == "white"
+                                    else chess.BLACK
                                 )
-                                legal_sync = exact_sync
-                                if exact_sync.status not in {"advanced", "unchanged"}:
-                                    legal_sync = game.reconcile_occupancy(
-                                        occupancy.occupied,
-                                        highlighted_squares=highlighted_squares,
-                                        observed_board_fen=recognition.board_fen,
-                                        max_plies=4,
-                                        time_budget_ms=250,
+                                if highlighted is not None:
+                                    last_move_uci, moved_color = highlighted
+                                    turn_candidates = ((not moved_color, last_move_uci),)
+                                else:
+                                    turn_candidates = (
+                                        (current_turn, None),
+                                        (not current_turn, None),
                                     )
 
-                            exact_now_matches = bool(
-                                legal_sync is not None
-                                and legal_sync.snapshot.board_fen
-                                == recognition.board_fen
-                            )
-                            if legal_sync is not None and (
-                                legal_sync.status == "advanced"
-                                or (
-                                    legal_sync.status == "unchanged"
-                                    and exact_now_matches
+                                snapshot = None
+                                last_sync_error: GameStateError | None = None
+                                selected_turn: chess.Color | None = None
+                                selected_last_move: str | None = None
+                                for turn, last_move_uci in turn_candidates:
+                                    try:
+                                        probe = chess.Board(
+                                            f"{effective_board_fen} "
+                                            f"{'w' if turn else 'b'} - - 0 1"
+                                        )
+                                        if not probe.is_valid():
+                                            raise GameStateError(
+                                                "Vị trí nhận diện không tạo thành một"
+                                                " thế cờ hợp lệ"
+                                            )
+                                        selected_turn = turn
+                                        selected_last_move = last_move_uci
+                                        snapshot = game.snapshot()
+                                        break
+                                    except (GameStateError, ValueError) as exc:
+                                        last_sync_error = (
+                                            exc
+                                            if isinstance(exc, GameStateError)
+                                            else GameStateError(str(exc))
+                                        )
+
+                                if snapshot is not None and selected_turn is not None:
+                                    sync_key = (
+                                        effective_board_fen,
+                                        int(occupancy.occupied),
+                                        int(piece_colors.white),
+                                        int(piece_colors.black),
+                                        selected_turn,
+                                        selected_last_move,
+                                    )
+                                    if sync_key == manual_resync_key:
+                                        manual_resync_count += 1
+                                    else:
+                                        manual_resync_key = sync_key
+                                        manual_resync_count = 1
+
+                                    if manual_resync_count < needed_stable_reads:
+                                        self.signals.status_changed.emit(
+                                            "Đang xác minh toàn bộ bàn cờ trước khi thay "
+                                            f"trạng thái ({manual_resync_count}/"
+                                            f"{needed_stable_reads})…"
+                                        )
+                                        continue
+                                    try:
+                                        snapshot = game.resync_piece_placement(
+                                            effective_board_fen,
+                                            turn=selected_turn,
+                                            last_move_uci=selected_last_move,
+                                        )
+                                    except GameStateError as exc:
+                                        snapshot = None
+                                        last_sync_error = exc
+
+                                if snapshot is None:
+                                    detail = (
+                                        str(last_sync_error)
+                                        if last_sync_error is not None
+                                        else "không xác định được lượt đi"
+                                    )
+                                    self.signals.status_changed.emit(
+                                        f"Chưa thể đồng bộ lại: {detail}"
+                                    )
+                                    continue
+
+                                synced_move = (
+                                    highlighted[0]
+                                    if highlighted is not None
+                                    else None
                                 )
-                            ):
-                                snapshot = legal_sync.snapshot
                                 reset_filter()
                                 self.signals.recognition_ready.emit(
                                     {
                                         "status": "resynced",
-                                        "confidence": max(
-                                            recognition.confidence,
-                                            occupancy.confidence,
-                                        ),
+                                        "confidence": recognition.confidence,
                                         "board_fen": snapshot.board_fen,
-                                        "move": legal_sync.move_uci,
-                                        "san": legal_sync.move_san,
-                                        "moves": list(legal_sync.moves_uci),
-                                        "sans": list(legal_sync.moves_san),
-                                        "detail": "Đã đồng bộ bằng chuỗi nước hợp lệ",
+                                        "move": synced_move,
+                                        "san": None,
+                                        "moves": [synced_move] if synced_move else [],
+                                        "sans": [],
+                                        "detail": (
+                                            "Đã đồng bộ lại ngay từ toàn bộ bàn cờ hiện tại"
+                                        ),
                                     }
                                 )
                                 self.signals.state_changed.emit(snapshot.to_dict())
                                 analyze(frame_verified=True)
                                 continue
-                            failed_legal_sync_key = legal_sync_key
-
-                            snapshot = None
-                            last_sync_error: GameStateError | None = None
-                            selected_turn: chess.Color | None = None
-                            selected_last_move: str | None = None
-                            for turn, last_move_uci in turn_candidates:
-                                try:
-                                    # Do not commit yet. A full visual replacement
-                                    # is the last manual fallback and must repeat
-                                    # identically across several stable reads.
-                                    probe = chess.Board(
-                                        f"{recognition.board_fen} "
-                                        f"{'w' if turn else 'b'} - - 0 1"
-                                    )
-                                    if not probe.is_valid():
-                                        raise GameStateError(
-                                            "Vị trí nhận diện không tạo thành một thế cờ hợp lệ"
-                                        )
-                                    selected_turn = turn
-                                    selected_last_move = last_move_uci
-                                    snapshot = game.snapshot()
-                                    break
-                                except (GameStateError, ValueError) as exc:
-                                    last_sync_error = (
-                                        exc
-                                        if isinstance(exc, GameStateError)
-                                        else GameStateError(str(exc))
-                                    )
-
-                            if snapshot is not None and selected_turn is not None:
-                                sync_key = (
-                                    recognition.board_fen,
-                                    int(occupancy.occupied),
-                                    int(piece_colors.white),
-                                    int(piece_colors.black),
-                                    selected_turn,
-                                    selected_last_move,
-                                )
-                                if sync_key == manual_resync_key:
-                                    manual_resync_count += 1
-                                else:
-                                    manual_resync_key = sync_key
-                                    manual_resync_count = 1
-
-                                if manual_resync_count < 3:
-                                    self.signals.status_changed.emit(
-                                        "Đang xác minh toàn bộ bàn cờ trước khi thay "
-                                        f"trạng thái ({manual_resync_count}/3)…"
-                                    )
-                                    continue
-                                try:
-                                    snapshot = game.resync_piece_placement(
-                                        recognition.board_fen,
-                                        turn=selected_turn,
-                                        last_move_uci=selected_last_move,
-                                    )
-                                except GameStateError as exc:
-                                    snapshot = None
-                                    last_sync_error = exc
-
-                            if snapshot is None:
-                                detail = (
-                                    str(last_sync_error)
-                                    if last_sync_error is not None
-                                    else "không xác định được lượt đi"
-                                )
-                                self.signals.status_changed.emit(
-                                    f"Chưa thể đồng bộ lại: {detail}"
-                                )
-                                continue
-
-                            synced_move = (
-                                highlighted[0]
-                                if highlighted is not None
-                                else None
-                            )
-                            reset_filter()
-                            self.signals.recognition_ready.emit(
-                                {
-                                    "status": "resynced",
-                                    "confidence": recognition.confidence,
-                                    "board_fen": snapshot.board_fen,
-                                    "move": synced_move,
-                                    "san": None,
-                                    "moves": [synced_move] if synced_move else [],
-                                    "sans": [],
-                                    "detail": (
-                                        "Đã đồng bộ lại ngay từ toàn bộ bàn cờ hiện tại"
-                                    ),
-                                }
-                            )
-                            self.signals.state_changed.emit(snapshot.to_dict())
-                            analyze(frame_verified=True)
-                            continue
 
                         exact_vision_is_reliable = (
                             plausible_board
@@ -1221,7 +1334,7 @@ class DesktopAnalyzerWorker:
                         )
                         reconciliation = (
                             game.reconcile_piece_placement(
-                                recognition.board_fen,
+                                effective_board_fen,
                                 # A guessed correction can silently delete a
                                 # piece and poison every later position.
                                 max_square_mismatches=0,
@@ -1237,7 +1350,7 @@ class DesktopAnalyzerWorker:
                         exact_authoritative_match = bool(
                             reconciliation is not None
                             and reconciliation.snapshot.board_fen
-                            == recognition.board_fen
+                            == effective_board_fen
                         )
 
                         # If exact piece classification fails, follow the
@@ -1255,7 +1368,7 @@ class DesktopAnalyzerWorker:
                             occupancy_reconciliation = game.reconcile_occupancy(
                                 occupancy.occupied,
                                 highlighted_squares=highlighted_squares,
-                                observed_board_fen=recognition.board_fen,
+                                observed_board_fen=effective_board_fen,
                                 max_plies=2,
                             )
                             if (
@@ -1293,7 +1406,7 @@ class DesktopAnalyzerWorker:
                         # exact-piece recovery key.
                         legal_sync_key = (
                             game.snapshot().fen,
-                            recognition.board_fen,
+                            effective_board_fen,
                             int(occupancy.occupied),
                             highlighted_squares,
                         )
@@ -1308,7 +1421,7 @@ class DesktopAnalyzerWorker:
                             deep_occupancy = game.reconcile_occupancy(
                                 occupancy.occupied,
                                 highlighted_squares=highlighted_squares,
-                                observed_board_fen=recognition.board_fen,
+                                observed_board_fen=effective_board_fen,
                                 max_plies=3,
                                 time_budget_ms=75,
                             )
@@ -1362,7 +1475,7 @@ class DesktopAnalyzerWorker:
                             inferred_turn = not moved_color
                             try:
                                 probe = chess.Board(
-                                    f"{recognition.board_fen} "
+                                    f"{effective_board_fen} "
                                     f"{'w' if inferred_turn else 'b'} - - 0 1"
                                 )
                                 candidate_is_valid = probe.is_valid()
@@ -1371,7 +1484,7 @@ class DesktopAnalyzerWorker:
 
                             if candidate_is_valid:
                                 candidate_key = (
-                                    recognition.board_fen,
+                                    effective_board_fen,
                                     int(occupancy.occupied),
                                     int(piece_colors.white),
                                     int(piece_colors.black),
@@ -1386,7 +1499,7 @@ class DesktopAnalyzerWorker:
 
                                 if automatic_resync_count >= 5:
                                     snapshot = game.resync_piece_placement(
-                                        recognition.board_fen,
+                                        effective_board_fen,
                                         turn=inferred_turn,
                                         last_move_uci=last_move_uci,
                                     )
