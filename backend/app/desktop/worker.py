@@ -272,6 +272,7 @@ class DesktopAnalyzerWorker:
         next_capture = 0.0
         force_resync_requested = False
         force_resync_wait_reads = 0
+        sync_game_origin = False
         manual_resync_key: tuple[object, ...] | None = None
         manual_resync_count = 0
         automatic_resync_key: tuple[object, ...] | None = None
@@ -287,7 +288,7 @@ class DesktopAnalyzerWorker:
 
         def reset_filter(*, clear_force_resync: bool = True) -> None:
             nonlocal candidate_gray, candidate_frame, stable_count, last_digest
-            nonlocal force_resync_requested, force_resync_wait_reads
+            nonlocal force_resync_requested, force_resync_wait_reads, sync_game_origin
             nonlocal manual_resync_key, manual_resync_count
             nonlocal automatic_resync_key, automatic_resync_count
             nonlocal failed_legal_sync_key, verified_fen
@@ -304,6 +305,7 @@ class DesktopAnalyzerWorker:
             if clear_force_resync:
                 force_resync_requested = False
                 force_resync_wait_reads = 0
+                sync_game_origin = False
 
         def extract_board_frame(
             frame: np.ndarray,
@@ -535,6 +537,7 @@ class DesktopAnalyzerWorker:
                                 # has a legal path to the board on screen.
                                 force_resync_requested = True
                                 force_resync_wait_reads = 0
+                                sync_game_origin = False
                                 next_capture = 0.0
                                 self.signals.running_changed.emit(True)
                                 self.signals.status_changed.emit(
@@ -784,6 +787,17 @@ class DesktopAnalyzerWorker:
                                 cancel_analysis()
                                 force_resync_requested = True
                                 force_resync_wait_reads = 0
+                                sync_game_origin = True
+                                # Seed the stability filter with the already-captured
+                                # clean board_frame so the very next loop iteration
+                                # immediately inspects it without waiting extra frames.
+                                candidate_frame = board_frame
+                                candidate_gray = cv2.cvtColor(
+                                    cv2.resize(board_frame, (96, 96), interpolation=cv2.INTER_AREA),
+                                    cv2.COLOR_BGR2GRAY,
+                                )
+                                stable_count = max(0, self.config.stable_frames - 1)
+                                last_digest = None
                                 next_capture = 0.0
                                 self.signals.running_changed.emit(True)
                                 self.signals.status_changed.emit(
@@ -795,7 +809,7 @@ class DesktopAnalyzerWorker:
                     now = time.monotonic()
                     if not running or region is None or now < next_capture:
                         continue
-                    next_capture = now + 0.1
+                    next_capture = now + 0.05
 
                     try:
                         frame = extract_board_frame(self._grab_live(capturer, region))
@@ -1147,7 +1161,7 @@ class DesktopAnalyzerWorker:
                                     == int(observed_board.occupied)
                                 )
                                 colors_ok = piece_colors_agree
-                                needed_stable_reads = 3
+                                needed_stable_reads = 1 if sync_game_origin else 3
                             else:
                                 # Tier 2: relaxed gates for textured boards and
                                 # check highlights that depress confidence.
@@ -1210,6 +1224,7 @@ class DesktopAnalyzerWorker:
                                     # so normal tracking can take over.
                                     force_resync_requested = False
                                     force_resync_wait_reads = 0
+                                    sync_game_origin = False
                                     manual_resync_key = None
                                     manual_resync_count = 0
                                     # Fall through to normal tracking below.
@@ -1326,6 +1341,33 @@ class DesktopAnalyzerWorker:
                                 analyze(frame_verified=True)
                                 continue
 
+                        # ── Mid-drag / held-piece protection ──────────────────
+                        # When the user picks up a piece without dropping it,
+                        # that square becomes empty while every remaining piece
+                        # keeps its exact color (removed_drag == 1 square,
+                        # added_drag == 0, no color flip on surviving squares).
+                        # A real capture always causes the destination square
+                        # to change color, so this guard is 100% safe.
+                        cur_board_drag = game.board_copy()
+                        cur_occ_drag = int(cur_board_drag.occupied)
+                        new_occ_drag = int(occupancy.occupied)
+                        removed_drag = cur_occ_drag & ~new_occ_drag
+                        added_drag = new_occ_drag & ~cur_occ_drag
+                        if (
+                            occupancy.confidence >= 0.58
+                            and piece_colors.confidence >= 0.72
+                            and bin(removed_drag).count("1") == 1
+                            and added_drag == 0
+                            and int(piece_colors.white)
+                            == (int(cur_board_drag.occupied_co[chess.WHITE]) & new_occ_drag)
+                            and int(piece_colors.black)
+                            == (int(cur_board_drag.occupied_co[chess.BLACK]) & new_occ_drag)
+                        ):
+                            self.signals.status_changed.emit(
+                                "Đang giữ quân — chờ thả quân để nhận diện…"
+                            )
+                            continue
+
                         exact_vision_is_reliable = (
                             plausible_board
                             and piece_occupancy_agrees
@@ -1422,8 +1464,8 @@ class DesktopAnalyzerWorker:
                                 occupancy.occupied,
                                 highlighted_squares=highlighted_squares,
                                 observed_board_fen=effective_board_fen,
-                                max_plies=3,
-                                time_budget_ms=75,
+                                max_plies=4,
+                                time_budget_ms=95,
                             )
                             if deep_occupancy.status == "advanced":
                                 reset_filter()
@@ -1436,7 +1478,7 @@ class DesktopAnalyzerWorker:
                                         "san": deep_occupancy.move_san,
                                         "moves": list(deep_occupancy.moves_uci),
                                         "sans": list(deep_occupancy.moves_san),
-                                        "detail": "Đã bắt kịp chuỗi 3 nước bằng các ô có quân",
+                                        "detail": "Đã bắt kịp chuỗi nước nhanh bằng các ô có quân",
                                     }
                                 )
                                 self.signals.state_changed.emit(
@@ -1497,7 +1539,7 @@ class DesktopAnalyzerWorker:
                                     automatic_resync_key = candidate_key
                                     automatic_resync_count = 1
 
-                                if automatic_resync_count >= 5:
+                                if automatic_resync_count >= 2:
                                     snapshot = game.resync_piece_placement(
                                         effective_board_fen,
                                         turn=inferred_turn,
@@ -1519,7 +1561,7 @@ class DesktopAnalyzerWorker:
                                             "sans": [],
                                             "detail": (
                                                 "Đã tự đồng bộ lại từ toàn bộ bàn cờ "
-                                                "sau 5 lần xác minh độc lập"
+                                                "sau 2 lần xác minh độc lập"
                                             ),
                                         }
                                     )
@@ -1529,7 +1571,7 @@ class DesktopAnalyzerWorker:
 
                                 self.signals.status_changed.emit(
                                     "Đang tự xác minh toàn bộ bàn cờ "
-                                    f"({automatic_resync_count}/5)…"
+                                    f"({automatic_resync_count}/2)…"
                                 )
                                 continue
 

@@ -1452,6 +1452,103 @@ def test_force_resync_auto_releases_instead_of_locking_worker_forever(
         worker.close()
         app.processEvents()
 
+def test_worker_ignores_lifted_piece_mid_drag_without_mutating_state(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Lifting a piece (1 square disappears, 0 land, no color flip) must NOT
+    trigger desync or state mutation.  After the piece is dropped on Nf3 the
+    worker must immediately advance to that position."""
+    from tests.test_recognizer import _render_illustrated_custom_theme
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    start = cv2.imread(str(FIXTURE_DIR / "new_theme_start.png"))
+    assert start is not None
+
+    # e4 e5 position
+    board_e4_e5 = chess.Board()
+    board_e4_e5.push_uci("e2e4")
+    board_e4_e5.push_uci("e7e5")
+    e4_e5_fen = board_e4_e5.fen()
+
+    # Frame: e4 e5 position rendered on custom theme
+    frame_e4_e5 = _render_illustrated_custom_theme(board_e4_e5, orientation="white")
+
+    # Mid-drag frame: same position but g1 knight removed (user holding it)
+    board_drag = board_e4_e5.copy()
+    board_drag.remove_piece_at(chess.G1)
+    frame_drag = _render_illustrated_custom_theme(board_drag, orientation="white")
+
+    # Nf3 frame: e4 e5 Nf3
+    board_nf3 = board_e4_e5.copy()
+    board_nf3.push_uci("g1f3")
+    frame_nf3 = _render_illustrated_custom_theme(board_nf3, orientation="white")
+    nf3_fen = board_nf3.fen()
+
+    current_frame = {"image": start.copy()}
+
+    monkeypatch.setattr(worker_module, "StockfishService", FakeEngine)
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab",
+        staticmethod(lambda _capturer, _region: current_frame["image"].copy()),
+    )
+    config = settings.model_copy(
+        update={
+            "calibration_path": tmp_path / "calibration.npz",
+            "stable_frames": 2,
+            "stable_threshold": 1.8,
+        }
+    )
+    worker = DesktopAnalyzerWorker(config)
+    states: list[dict] = []
+    recognized: list[dict] = []
+    statuses: list[str] = []
+    worker.signals.state_changed.connect(states.append)
+    worker.signals.recognition_ready.connect(recognized.append)
+    worker.signals.status_changed.connect(statuses.append)
+
+    try:
+        worker.set_region(ScreenRegion(0, 0, start.shape[1], start.shape[0]))
+        worker.calibrate(chess.STARTING_FEN, "white")
+        wait_until(lambda: config.calibration_path.exists())
+
+        worker.reset_game(e4_e5_fen)
+        wait_until(lambda: states and states[-1].get("fen") == e4_e5_fen)
+
+        # Show the mid-drag frame (g1 knight lifted, not yet placed)
+        current_frame["image"] = frame_drag
+        worker.start_capture()
+        wait_until(
+            lambda: any("Đang giữ quân" in s for s in statuses),
+            timeout=4.0,
+        )
+
+        # State must not have mutated — still e4 e5
+        assert states[-1]["fen"] == e4_e5_fen, (
+            f"State mutated during mid-drag: got {states[-1]['fen']}"
+        )
+        assert not any(
+            item.get("status") == "desynced" for item in recognized
+        ), "Worker emitted desynced during mid-drag"
+
+        # Now drop the knight on f3
+        current_frame["image"] = frame_nf3
+        wait_until(
+            lambda: any(item.get("fen") == nf3_fen for item in states),
+            timeout=4.0,
+        )
+        assert states[-1]["fen"] == nf3_fen, (
+            f"Worker did not advance to Nf3: got {states[-1]['fen']}"
+        )
+        assert any(
+            item.get("status") == "advanced" and item.get("move") == "g1f3"
+            for item in recognized
+        ), "Worker did not emit 'advanced' for g1f3"
+    finally:
+        worker.close()
+        app.processEvents()
+
 def test_sync_game_auto_learns_new_theme_even_after_opening_moves_played(
     tmp_path: Path,
     monkeypatch,

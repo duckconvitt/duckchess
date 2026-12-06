@@ -799,6 +799,80 @@ def test_reconcile_occupancy_tolerates_single_square_noise_when_disambiguated_by
         f"Expected moves_san ('Rxe4', 'Rxc1+') but got {result.moves_san}"
     )
 
+def _visual_index_white(square_name: str) -> int:
+    """Return the visual cell index (0-63) for a named square under white orientation."""
+    sq = chess.parse_square(square_name)
+    file_idx = chess.square_file(sq)
+    rank = chess.square_rank(sq)
+    return (7 - rank) * 8 + file_idx
+
+def _make_plain_board_image(size: int = 512) -> np.ndarray:
+    """Render a plain green/cream 8×8 board with no pieces."""
+    image = np.zeros((size, size, 3), dtype=np.uint8)
+    step = size // 8
+    for row in range(8):
+        for col in range(8):
+            color = (200, 220, 190) if (row + col) % 2 == 0 else (80, 130, 70)
+            image[row * step : (row + 1) * step, col * step : (col + 1) * step] = color
+    return image
+
+def _paint_visual_tile(
+    image: np.ndarray,
+    visual_index: int,
+    bgr: tuple[int, int, int],
+) -> None:
+    """Flood-fill a visual cell (row-major, top-left=0) with a solid colour."""
+    size = image.shape[0]
+    step = size // 8
+    row, col = divmod(visual_index, 8)
+    image[row * step : (row + 1) * step, col * step : (col + 1) * step] = bgr
+
+def test_infer_highlighted_squares_ignores_red_premove_pair_and_keeps_last_move() -> None:
+    """2 olive-yellow last-move squares + 2 coral-red premove squares → olive pair returned."""
+    image = _make_plain_board_image(512)
+
+    # Last-move highlight: e7 and e5 — olive-yellow.
+    vis_e7 = _visual_index_white("e7")  # row=1, col=4  → index 12
+    vis_e5 = _visual_index_white("e5")  # row=3, col=4  → index 28
+    _paint_visual_tile(image, vis_e7, (40, 180, 180))
+    _paint_visual_tile(image, vis_e5, (38, 178, 182))
+
+    # Premove highlight: d1 and h5 — bright coral-red.
+    vis_d1 = _visual_index_white("d1")  # row=7, col=3  → index 59
+    vis_h5 = _visual_index_white("h5")  # row=3, col=7  → index 31
+    _paint_visual_tile(image, vis_d1, (70, 80, 225))
+    _paint_visual_tile(image, vis_h5, (70, 80, 225))
+
+    squares = TemplateRecognizer._split_squares(
+        cv2.resize(image, (576, 576), interpolation=cv2.INTER_AREA)
+    )
+    result = TemplateRecognizer._infer_highlighted_visual_pair(squares)
+
+    assert result is not None, "Should detect the olive-yellow last-move pair"
+    # Map 512-pixel visual indices to 576-pixel visual indices — indices are identical
+    # (both are row-major 8×8 cell indices independent of image size).
+    assert set(result) == {vis_e7, vis_e5}, (
+        f"Expected visual indices {{{vis_e7}, {vis_e5}}} (e7, e5) but got {set(result)}"
+    )
+
+def test_infer_highlighted_squares_returns_none_when_only_red_premove_present() -> None:
+    """Only 2 coral-red premove squares present → no valid last-move pair → None."""
+    image = _make_plain_board_image(512)
+
+    vis_d1 = _visual_index_white("d1")
+    vis_h5 = _visual_index_white("h5")
+    _paint_visual_tile(image, vis_d1, (70, 80, 225))
+    _paint_visual_tile(image, vis_h5, (70, 80, 225))
+
+    squares = TemplateRecognizer._split_squares(
+        cv2.resize(image, (576, 576), interpolation=cv2.INTER_AREA)
+    )
+    result = TemplateRecognizer._infer_highlighted_visual_pair(squares)
+
+    assert result is None, (
+        f"Expected None (only red premove squares) but got {result}"
+    )
+
 def test_multi_theme_bank_remembers_and_restores_previous_theme_midgame(
     tmp_path: Path,
 ) -> None:

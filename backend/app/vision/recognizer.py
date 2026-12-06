@@ -1317,6 +1317,48 @@ class TemplateRecognizer:
         ranked = np.argsort(distances)[::-1]
         first, second, third, fourth = (int(ranked[index]) for index in range(4))
 
+        # ---------------------------------------------------------------------------
+        # Premove / check-glow filter: coral-red squares are NOT last-move squares.
+        # Chess.com and Lichess paint queued premove squares bright coral/crimson
+        # (R channel well above B and G both in absolute terms and relative to the
+        # median tile colour).  If any of the top-4 outlier squares is red-tinted
+        # the normal tier logic is replaced by a non-red pair search.
+        # ---------------------------------------------------------------------------
+        def is_red_tint(idx: int) -> bool:
+            # deltas is in BGR order: index 0=B, 1=G, 2=R.
+            red_shift = float(deltas[idx, 2] - max(deltas[idx, 0], deltas[idx, 1]))
+            red_abs = float(colors[idx, 2] - max(colors[idx, 0], colors[idx, 1]))
+            return red_shift >= 30.0 and red_abs >= 38.0
+
+        has_red = any(
+            distances[int(idx)] >= 18.0 and is_red_tint(int(idx))
+            for idx in ranked[:4]
+        )
+
+        if has_red:
+            non_red = [int(idx) for idx in ranked[:8] if not is_red_tint(int(idx))]
+            if len(non_red) < 2:
+                return None
+            a, b = non_red[0], non_red[1]
+            c = non_red[2] if len(non_red) >= 3 else non_red[1]
+            if distances[b] < 18.0:
+                return None
+            cos_ab = float(np.dot(deltas[a], deltas[b])) / (
+                float(distances[a] * distances[b]) + 1e-8
+            )
+            mag_ratio = min(float(distances[a]), float(distances[b])) / max(
+                float(distances[a]), float(distances[b]), 1e-8
+            )
+            if distances[b] >= 25.0 and distances[b] >= max(1.0, distances[c]) * 2.2:
+                return (a, b)
+            if (
+                distances[b] >= max(1.0, distances[c]) * 1.45
+                and cos_ab >= 0.84
+                and mag_ratio >= 0.52
+            ):
+                return (a, b)
+            return None
+
         # Tier 1: strong unambiguous 2-square highlight (original threshold).
         if distances[second] >= 25.0 and distances[second] >= max(1.0, distances[third]) * 2.5:
             return (first, second)
