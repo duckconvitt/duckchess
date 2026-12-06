@@ -470,10 +470,11 @@ class DesktopMainWindow(QMainWindow):
         for label, key in WHITE_OPENINGS:
             idx = self.white_opening_combo.count()
             self.white_opening_combo.addItem(label, key)
-            if key in WARNING_OPENING_KEYS:
-                self.white_opening_combo.setItemData(
-                    idx, QColor("#ff6b6b"), Qt.ItemDataRole.ForegroundRole
-                )
+            self.white_opening_combo.setItemData(
+                idx,
+                QColor("#ff6b6b") if key in WARNING_OPENING_KEYS else QColor("#e8ebe2"),
+                Qt.ItemDataRole.ForegroundRole,
+            )
         self.white_opening_combo.setToolTip("Ưu tiên gợi ý nước đi theo khai cuộc Trắng đã chọn (mặc định: Không).")
         white_open_row.addWidget(white_open_caption)
         white_open_row.addStretch()
@@ -487,10 +488,11 @@ class DesktopMainWindow(QMainWindow):
         for label, key in BLACK_OPENINGS:
             idx = self.black_opening_combo.count()
             self.black_opening_combo.addItem(label, key)
-            if key in WARNING_OPENING_KEYS:
-                self.black_opening_combo.setItemData(
-                    idx, QColor("#ff6b6b"), Qt.ItemDataRole.ForegroundRole
-                )
+            self.black_opening_combo.setItemData(
+                idx,
+                QColor("#ff6b6b") if key in WARNING_OPENING_KEYS else QColor("#e8ebe2"),
+                Qt.ItemDataRole.ForegroundRole,
+            )
         self.black_opening_combo.setToolTip("Ưu tiên gợi ý nước đi theo khai cuộc Đen đã chọn (mặc định: Không).")
         black_open_row.addWidget(black_open_caption)
         black_open_row.addStretch()
@@ -769,7 +771,11 @@ class DesktopMainWindow(QMainWindow):
 
     def _update_opening_combo_warning_style(self, combo: QComboBox) -> None:
         if str(combo.currentData() or "") in WARNING_OPENING_KEYS:
-            combo.setStyleSheet("color: #ff6b6b; font-weight: 600;")
+            combo.setStyleSheet(
+                "QComboBox { color: #ff6b6b; font-weight: 600; }"
+                " QComboBox QAbstractItemView { background: #171b14; color: #e8ebe2;"
+                " font-weight: 400; selection-background-color: #394426; }"
+            )
         else:
             combo.setStyleSheet("")
 
