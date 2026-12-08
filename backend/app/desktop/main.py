@@ -527,6 +527,14 @@ class DesktopMainWindow(QMainWindow):
         )
         card_layout.addWidget(self.eval_bar_checkbox)
 
+        self.demo_record_checkbox = QCheckBox("Chế độ quay video (giữ mũi tên khi ghi hình)")
+        self.demo_record_checkbox.setChecked(False)
+        self.demo_record_checkbox.setToolTip(
+            "Bật khi quay màn hình (OBS, Xbox Game Bar...) để mũi tên và thanh đánh giá "
+            "xuất hiện trong video. Tắt để ẩn chúng khỏi mọi bản ghi/chụp màn hình."
+        )
+        card_layout.addWidget(self.demo_record_checkbox)
+
         update_caption = QLabel("CẬP NHẬT PHIÊN BẢN")
         update_caption.setObjectName("eyebrow")
         card_layout.addWidget(update_caption)
@@ -835,6 +843,7 @@ class DesktopMainWindow(QMainWindow):
         self.arrow_opacity_slider.valueChanged.connect(self._arrow_opacity_changed)
         self.overlay_checkbox.toggled.connect(self._overlay_toggled)
         self.eval_bar_checkbox.toggled.connect(self._eval_bar_toggled)
+        self.demo_record_checkbox.toggled.connect(self._demo_record_toggled)
         self.auto_update_checkbox.toggled.connect(self._auto_update_toggled)
         self.check_update_button.clicked.connect(self._manual_check_updates)
         self.update_details_button.clicked.connect(self._open_update_dialog)
@@ -1261,6 +1270,13 @@ class DesktopMainWindow(QMainWindow):
         self.eval_bar_checkbox.blockSignals(True)
         self.eval_bar_checkbox.setChecked(bool(eval_bar_enabled))
         self.eval_bar_checkbox.blockSignals(False)
+        demo_enabled = self._settings.value("display/demo_recording_mode", False, type=bool)
+        self.demo_record_checkbox.blockSignals(True)
+        self.demo_record_checkbox.setChecked(bool(demo_enabled))
+        self.demo_record_checkbox.blockSignals(False)
+        if hasattr(self._worker, "set_demo_recording_mode"):
+            self._worker.set_demo_recording_mode(bool(demo_enabled))
+        self._ensure_overlay().set_exclude_from_capture(not bool(demo_enabled))
         auto_update_enabled = self._settings.value("update/auto_check", True, type=bool)
         self.auto_update_checkbox.blockSignals(True)
         self.auto_update_checkbox.setChecked(bool(auto_update_enabled))

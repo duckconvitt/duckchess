@@ -166,6 +166,7 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
             self.signals = DesktopWorkerSignals()
             self.elo_calls: list[tuple[int | None, bool]] = []
             self.sync_calls: list[object] = []
+            self.demo_calls: list[bool] = []
 
         def set_analysis_time(self, *_args, **_kwargs) -> None:
             pass
@@ -181,6 +182,9 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
 
         def sync_game(self, exclude_region=None) -> None:
             self.sync_calls.append(exclude_region)
+
+        def set_demo_recording_mode(self, enabled: bool) -> None:
+            self.demo_calls.append(enabled)
 
         def close(self) -> None:
             pass
@@ -249,10 +253,22 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
             "apply_fen_button",
             "analyze_button",
             "region_label",
-            "demo_record_checkbox",
             "orientation_combo",
         ):
             assert not hasattr(window, legacy_attr)
+
+        # demo_record_checkbox is present, unchecked by default.
+        assert window.demo_record_checkbox.isChecked() is False
+
+        # Enabling demo mode makes the overlay visible to screen recorders.
+        window.demo_record_checkbox.setChecked(True)
+        assert window._worker.demo_calls[-1] is True
+        assert window._overlay._exclude_from_capture is False
+
+        # Disabling hides arrows from recorders again.
+        window.demo_record_checkbox.setChecked(False)
+        assert window._worker.demo_calls[-1] is False
+        assert window._overlay._exclude_from_capture is True
 
         # Region detection + analysis suggestions drive the real-board overlay.
         window._region_detected(120, 140, 480, 480)
