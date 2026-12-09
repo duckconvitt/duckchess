@@ -873,6 +873,72 @@ def test_infer_highlighted_squares_returns_none_when_only_red_premove_present() 
         f"Expected None (only red premove squares) but got {result}"
     )
 
+def test_locate_board_does_not_shift_onto_dark_player_banner_below_rank1() -> None:
+    """locate_board must not shift 1 row down onto a dark player banner.
+
+    Regression for Chess.com 1.e4 e6: the 1-row-shifted candidate drops
+    Rank 8 (dark back-rank pieces) and gains a uniform dark banner row,
+    which previously scored comparably to the true board under median scoring.
+    The edge_factor fix penalises candidates where any outer row/col loses
+    positive checkerboard contrast, ensuring the true 8×8 crop always wins.
+    """
+    scene_h, scene_w = 720, 1080
+    board_x, board_y, board_size = 180, 100, 480
+    scene = np.full((scene_h, scene_w, 3), (44, 40, 38), dtype=np.uint8)
+
+    # Render a Chess.com-style board after 1.e4 e6 (white orientation).
+    after_e4_e6 = chess.Board()
+    after_e4_e6.push_uci("e2e4")
+    after_e4_e6.push_uci("e7e6")
+    board_img = render_board(after_e4_e6, size=board_size, orientation="white")
+    scene[board_y : board_y + board_size, board_x : board_x + board_size] = board_img
+
+    # Dark player avatar / nameplate immediately below the board.
+    banner_top = board_y + board_size + 4
+    banner_bottom = banner_top + 46
+    scene[banner_top:banner_bottom, board_x : board_x + board_size] = (28, 30, 32)
+    # Simulate a small avatar circle on the left of the banner.
+    cv2.circle(
+        scene,
+        (board_x + 20, (banner_top + banner_bottom) // 2),
+        16,
+        (60, 62, 65),
+        -1,
+    )
+    # Player name text in a slightly lighter gray.
+    cv2.putText(
+        scene,
+        "Ndjbbd (1842)",
+        (board_x + 44, banner_top + 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (140, 142, 145),
+        1,
+        cv2.LINE_AA,
+    )
+
+    detected = TemplateRecognizer.locate_board(scene)
+
+    assert detected is not None, "locate_board should find the board in the scene"
+    assert abs(detected.top - board_y) <= 6, (
+        f"Detected top {detected.top} deviates more than 6 px from expected {board_y}"
+    )
+    assert abs(detected.left - board_x) <= 6, (
+        f"Detected left {detected.left} deviates more than 6 px from expected {board_x}"
+    )
+    assert abs(detected.size - board_size) <= 10, (
+        f"Detected size {detected.size} deviates more than 10 px from expected {board_size}"
+    )
+
+    crop = detected.crop(scene)
+    opening = TemplateRecognizer.infer_opening_position(crop, max_plies=4)
+    assert opening is not None, (
+        "infer_opening_position should recognise the 1.e4 e6 position from the detected crop"
+    )
+    assert opening.moves_uci == ("e2e4", "e7e6"), (
+        f"Expected moves_uci ('e2e4', 'e7e6') but got {opening.moves_uci}"
+    )
+
 def test_multi_theme_bank_remembers_and_restores_previous_theme_midgame(
     tmp_path: Path,
 ) -> None:

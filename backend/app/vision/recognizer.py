@@ -1864,6 +1864,32 @@ class TemplateRecognizer:
 
             raw = between / (5.0 + w_comb)
             score = raw * np.clip(grid_ratio, 0.5, 2.5)
+
+            if use_median:
+                axis = (first_color - second_color) / np.maximum(between[:, None], 1e-6)
+                r0_l = colors[:, (0, 2, 4, 6), :].mean(axis=1)
+                r0_d = colors[:, (1, 3, 5, 7), :].mean(axis=1)
+                r0_proj = np.sum((r0_l - r0_d) * axis, axis=1)
+                r7_l = colors[:, (57, 59, 61, 63), :].mean(axis=1)
+                r7_d = colors[:, (56, 58, 60, 62), :].mean(axis=1)
+                r7_proj = np.sum((r7_l - r7_d) * axis, axis=1)
+                c0_l = colors[:, (0, 16, 32, 48), :].mean(axis=1)
+                c0_d = colors[:, (8, 24, 40, 56), :].mean(axis=1)
+                c0_proj = np.sum((c0_l - c0_d) * axis, axis=1)
+                c7_l = colors[:, (15, 31, 47, 63), :].mean(axis=1)
+                c7_d = colors[:, (7, 23, 39, 55), :].mean(axis=1)
+                c7_proj = np.sum((c7_l - c7_d) * axis, axis=1)
+                min_edge_proj = np.minimum(
+                    np.minimum(r0_proj, r7_proj),
+                    np.minimum(c0_proj, c7_proj),
+                )
+                edge_factor = np.where(
+                    min_edge_proj >= between * 0.25,
+                    1.0,
+                    np.where(min_edge_proj >= between * 0.10, 0.55, 0.20),
+                )
+                score = score * edge_factor
+
             return score, raw, between
 
         top_candidates: list[tuple[float, int, int, int]] = []

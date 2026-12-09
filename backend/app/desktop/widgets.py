@@ -74,7 +74,7 @@ class ChessBoardWidget(QWidget):
         self._sparkle_timer = QTimer(self)
         self._sparkle_timer.setInterval(110)
         self._sparkle_timer.timeout.connect(self._advance_sparkles)
-        self.setMinimumSize(280, 280)
+        self.setMinimumSize(220, 220)
         self.setToolTip(MOVE_LEGEND)
 
     def set_interactive(self, enabled: bool) -> None:

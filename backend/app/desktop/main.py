@@ -209,8 +209,8 @@ class DesktopMainWindow(QMainWindow):
         if logo_path is not None:
             self.setWindowIcon(QIcon(str(logo_path)))
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumSize(420, 680)
-        self.resize(460, 760)
+        self.setMinimumSize(380, 520)
+        self.resize(450, 740)
         self._settings = QSettings("ChessAI", "DesktopAnalyzer")
         self._worker = DesktopAnalyzerWorker(settings)
         self._region: ScreenRegion | None = None
@@ -1037,12 +1037,19 @@ class DesktopMainWindow(QMainWindow):
         if screen is None:
             return
         available = screen.availableGeometry()
+        max_client_h = max(520, available.height() - 34)
+        if self.height() > max_client_h:
+            self.resize(self.width(), max_client_h)
+
         width = self.width()
         right_x = region_rect.right() + 14
         left_x = region_rect.left() - width - 14
         x = right_x if right_x + width <= available.right() else left_x
         x = max(available.left(), min(x, available.right() - width))
-        y = max(available.top(), min(region_rect.top(), available.bottom() - self.height()))
+        frame_height = self.frameGeometry().height()
+        if frame_height <= 0:
+            frame_height = self.height()
+        y = max(available.top(), min(region_rect.top(), available.bottom() - frame_height))
         self.move(x, y)
 
     def _sync_orientation_ui(self, orientation: str) -> None:
@@ -1309,10 +1316,19 @@ class DesktopMainWindow(QMainWindow):
         if geometry:
             self.restoreGeometry(geometry)
         screen = QGuiApplication.primaryScreen()
-        max_h = screen.availableGeometry().height() - 40 if screen is not None else 760
-        target_min_h = min(680, max(560, max_h))
-        if self.width() < 420 or self.height() < target_min_h:
-            self.resize(max(self.width(), 460), max(self.height(), min(760, max_h)))
+        if screen is not None:
+            avail = screen.availableGeometry()
+            max_h = max(520, avail.height() - 20)
+            max_w = max(380, avail.width() - 24)
+            desired_w = max(self.width(), 450)
+            desired_h = max(self.height(), min(740, max_h))
+            if (
+                self.height() > max_h
+                or self.width() > max_w
+                or self.width() < 380
+                or self.height() < min(640, max_h)
+            ):
+                self.resize(min(desired_w, max_w), min(desired_h, max_h))
 
         keys = ("left", "top", "width", "height")
         values = [self._settings.value(f"region/{key}") for key in keys]
