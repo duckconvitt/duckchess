@@ -634,7 +634,7 @@ class DesktopAnalyzerWorker:
                                 starting_board = chess.Board()
                                 opening = recognizer.infer_opening_position(
                                     board_frame,
-                                    max_plies=4,
+                                    max_plies=6,
                                 )
                                 if opening is not None:
                                     metadata = recognizer.calibrate(
@@ -707,18 +707,29 @@ class DesktopAnalyzerWorker:
                                     analyze(frame_verified=True)
                                     continue
 
-                                recognizer.select_best_theme(board_frame)
+                                if recognizer.select_best_theme(
+                                    board_frame, force_check=True
+                                ):
+                                    self.signals.calibration_ready.emit(
+                                        recognizer.metadata
+                                    )
 
                                 # If the user switched theme mid-game while the
                                 # authoritative position on screen has not moved,
                                 # adapt templates directly from the known position.
                                 live_board = game.board_copy()
-                                if len(live_board.piece_map()) >= 10:
+                                if len(live_board.piece_map()) >= 8:
                                     need_midgame_adapt = not recognizer.calibrated
                                     if not need_midgame_adapt:
                                         try:
                                             probe_rec = recognizer.recognize(board_frame)
-                                            need_midgame_adapt = probe_rec.confidence < 0.78
+                                            need_midgame_adapt = (
+                                                probe_rec.confidence < 0.78
+                                                or recognizer.occupied_piece_confidence(
+                                                    probe_rec
+                                                )
+                                                < 0.74
+                                            )
                                         except RecognitionError:
                                             need_midgame_adapt = True
                                     if need_midgame_adapt:
@@ -733,7 +744,7 @@ class DesktopAnalyzerWorker:
                                             )
                                             if (
                                                 uncal is not None
-                                                and uncal.confidence >= 0.70
+                                                and uncal.confidence >= 0.68
                                                 and int(uncal.white)
                                                 == int(live_board.occupied_co[chess.WHITE])
                                                 and int(uncal.black)
@@ -753,34 +764,21 @@ class DesktopAnalyzerWorker:
                                 if not recognizer.calibrated:
                                     self.signals.error.emit(
                                         "Chưa có mẫu quân cờ cho giao diện này. Hãy mở bàn cờ "
-                                        "ở đầu ván (0–2 nước đầu) rồi bấm Đồng bộ ván đấu để tự học bộ cờ."
+                                        "ở đầu ván (0–3 nước đầu) rồi bấm Đồng bộ ván đấu để tự học bộ cờ."
                                     )
                                     continue
 
                                 with recognizer.frame_cache(board_frame):
+                                    probe_sync_rec = recognizer.recognize(board_frame)
                                     colors = recognizer.recognize_piece_colors(board_frame)
-                                if colors.confidence >= 0.80:
-                                    upper_ranks = int(
-                                        chess.BB_RANK_6 | chess.BB_RANK_7 | chess.BB_RANK_8
+                                if recognizer.should_flip_orientation(
+                                    colors, probe_sync_rec.board_fen
+                                ):
+                                    flipped: Literal["white", "black"] = (
+                                        "black" if recognizer.orientation == "white" else "white"
                                     )
-                                    lower_ranks = int(
-                                        chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_3
-                                    )
-                                    white_high = (int(colors.white) & upper_ranks).bit_count()
-                                    white_low = (int(colors.white) & lower_ranks).bit_count()
-                                    black_low = (int(colors.black) & lower_ranks).bit_count()
-                                    black_high = (int(colors.black) & upper_ranks).bit_count()
-                                    if (
-                                        white_high >= 10
-                                        and black_low >= 10
-                                        and white_low <= 2
-                                        and black_high <= 2
-                                    ):
-                                        flipped: Literal["white", "black"] = (
-                                            "black" if recognizer.orientation == "white" else "white"
-                                        )
-                                        recognizer.set_orientation(flipped)
-                                        self.signals.orientation_changed.emit(flipped)
+                                    recognizer.set_orientation(flipped)
+                                    self.signals.orientation_changed.emit(flipped)
 
                                 running = True
                                 reset_filter()
@@ -854,8 +852,24 @@ class DesktopAnalyzerWorker:
 
                         with recognizer.frame_cache(candidate_frame):
                             recognition = recognizer.recognize(candidate_frame)
+                            occ_piece_conf = recognizer.occupied_piece_confidence(
+                                recognition
+                            )
+                            _probe_b = chess.Board(
+                                f"{recognition.board_fen} w - - 0 1"
+                            )
+                            _back_r = int(chess.BB_RANK_1 | chess.BB_RANK_8)
+                            _looks_broken = (
+                                len(_probe_b.pieces(chess.KING, chess.WHITE)) != 1
+                                or len(_probe_b.pieces(chess.KING, chess.BLACK)) != 1
+                                or bool(int(_probe_b.pawns) & _back_r)
+                            )
                             if (
-                                recognition.confidence < 0.80
+                                (
+                                    recognition.confidence < 0.82
+                                    or occ_piece_conf < 0.74
+                                    or _looks_broken
+                                )
                                 and not recognizer.check_standard_start(candidate_frame)
                                 and recognizer.select_best_theme(candidate_frame)
                             ):
@@ -1153,14 +1167,26 @@ class DesktopAnalyzerWorker:
 
                             if force_resync_wait_reads <= 4:
                                 req_conf = max(
-                                    0.85, self.config.min_recognition_confidence
+                                    0.76 if sync_game_origin else 0.85,
+                                    self.config.min_recognition_confidence,
                                 )
                                 occ_ok = (
-                                    occupancy.confidence >= 0.80
+                                    occupancy.confidence
+                                    >= (0.70 if sync_game_origin else 0.80)
                                     and int(occupancy.occupied)
                                     == int(observed_board.occupied)
                                 )
-                                colors_ok = piece_colors_agree
+                                colors_ok = (
+                                    piece_colors_agree
+                                    or (
+                                        sync_game_origin
+                                        and piece_colors.confidence >= 0.68
+                                        and int(piece_colors.occupied)
+                                        == int(occupancy.occupied)
+                                        and int(piece_colors.white) == observed_white
+                                        and int(piece_colors.black) == observed_black
+                                    )
+                                )
                                 needed_stable_reads = 1 if sync_game_origin else 3
                             else:
                                 # Tier 2: relaxed gates for textured boards and

@@ -518,3 +518,118 @@ def test_sync_game_minimizes_and_always_restores_window(tmp_path, monkeypatch) -
         window.close()
         window.deleteLater()
         app.processEvents()
+
+
+def test_close_hides_to_system_tray_keeps_worker_alive_and_quit_exits_cleanly(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.desktop.main as desktop_main
+    import app.desktop.play_tab as play_tab_module
+    from app.desktop.worker import DesktopWorkerSignals
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+    app = QApplication.instance() or QApplication([])
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(
+        QSettings.Format.IniFormat,
+        QSettings.Scope.UserScope,
+        str(tmp_path),
+    )
+
+    worker_instances: list[object] = []
+
+    class StubWorker:
+        def __init__(self, _config) -> None:
+            self.signals = DesktopWorkerSignals()
+            self.closed = False
+            self.sync_calls: list[object] = []
+            worker_instances.append(self)
+
+        def set_analysis_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_analysis_elo(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_demo_recording_mode(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_region(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reset_game(self, *_args, **_kwargs) -> None:
+            pass
+
+        def sync_game(self, exclude_region=None) -> None:
+            self.sync_calls.append(exclude_region)
+
+        def pause_capture(self) -> None:
+            pass
+
+        def start_capture(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+            self.closed = False
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(desktop_main, "DesktopAnalyzerWorker", StubWorker)
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+    monkeypatch.setattr(QSystemTrayIcon, "show", lambda self: None)
+    monkeypatch.setattr(QSystemTrayIcon, "showMessage", lambda self, *a, **kw: None)
+
+    quit_calls: list[bool] = []
+    monkeypatch.setattr(app, "quit", lambda: quit_calls.append(True))
+
+    window = desktop_main.DesktopMainWindow(
+        auto_check_updates=False,
+        enable_tray=True,
+    )
+    try:
+        window.show()
+        app.processEvents()
+        assert window.close_to_tray_checkbox.isChecked() is True
+        assert window._tray_icon is not None
+        assert len(worker_instances) == 1
+        stub_worker = worker_instances[0]
+
+        # Closing the window hides it to the system tray instead of stopping the worker.
+        window.close()
+        app.processEvents()
+        assert window.isHidden() is True
+        assert window._hidden_to_tray is True
+        assert stub_worker.closed is False
+
+        # Triggering sync while hidden in tray keeps it hidden and passes exclude_region=None.
+        window._sync_game()
+        assert stub_worker.sync_calls == [None]
+        assert window.isHidden() is True
+
+        # Left-clicking the tray icon restores the window.
+        window._on_tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+        app.processEvents()
+        assert window._hidden_to_tray is False
+        assert window.isHidden() is False
+
+        # Choosing "Thoát hẳn" shuts down background workers and quits the application.
+        window.quit_application()
+        app.processEvents()
+        assert stub_worker.closed is True
+        assert window._tray_icon is None
+        assert quit_calls == [True]
+    finally:
+        window.shutdown_for_quit()
+        window.deleteLater()
+        app.processEvents()

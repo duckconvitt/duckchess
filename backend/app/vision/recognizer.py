@@ -13,6 +13,8 @@ import chess
 import cv2
 import numpy as np
 
+from app.vision.theme_atlas import extract_live_empty_context, get_builtin_atlas
+
 
 PIECE_LABELS = tuple("PNBRQKpnbrqk")
 EMPTY_LABEL = "."
@@ -21,7 +23,7 @@ BOARD_SIZE = 576
 SHIFT_PAD = 3
 INNER_SIGNATURE_SIZE = SIGNATURE_SIZE - 2 * SHIFT_PAD
 INNER_SIGNATURE_DIM = 2 * INNER_SIGNATURE_SIZE * INNER_SIGNATURE_SIZE
-MAX_THEME_BANK_SIZE = 12
+MAX_THEME_BANK_SIZE = 32
 
 
 class CalibrationError(ValueError):
@@ -354,6 +356,81 @@ class TemplateRecognizer:
     def theme_count(self) -> int:
         return len(self._theme_bank)
 
+    @property
+    def builtin_theme_count(self) -> int:
+        return get_builtin_atlas().theme_count
+
+    @staticmethod
+    def occupied_piece_confidence(recognition: BoardRecognition) -> float:
+        """Mean classification confidence across only the non-empty squares."""
+
+        occ_confs = [
+            recognition.square_confidences[idx]
+            for idx, lbl in enumerate(recognition.labels)
+            if lbl != EMPTY_LABEL
+        ]
+        if not occ_confs:
+            return 0.0
+        return float(np.mean(occ_confs))
+
+    @staticmethod
+    def should_flip_orientation(
+        colors: PieceColorRecognition,
+        board_fen: str | None = None,
+    ) -> bool:
+        """Detect if white and black armies are clearly on their opposite home halves."""
+
+        if colors.confidence < 0.72:
+            return False
+        total_pieces = int(colors.occupied).bit_count()
+        if total_pieces < 10:
+            return False
+
+        upper_ranks = int(chess.BB_RANK_6 | chess.BB_RANK_7 | chess.BB_RANK_8)
+        lower_ranks = int(chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_3)
+        white_high = (int(colors.white) & upper_ranks).bit_count()
+        white_low = (int(colors.white) & lower_ranks).bit_count()
+        black_low = (int(colors.black) & lower_ranks).bit_count()
+        black_high = (int(colors.black) & upper_ranks).bit_count()
+
+        if (
+            white_high >= 10
+            and black_low >= 10
+            and white_low <= 2
+            and black_high <= 2
+        ):
+            return True
+
+        if total_pieces >= 12:
+            inverted_home = white_high + black_low
+            normal_home = white_low + black_high
+            if (
+                inverted_home >= max(8, int(total_pieces * 0.64))
+                and normal_home <= max(2, int(total_pieces * 0.15))
+                and white_high >= 4
+                and black_low >= 4
+            ):
+                return True
+
+        if board_fen is not None and total_pieces >= 14:
+            try:
+                board = chess.Board(f"{board_fen} w - - 0 1")
+            except ValueError:
+                board = None
+            if board is not None:
+                wk = board.king(chess.WHITE)
+                bk = board.king(chess.BLACK)
+                if (
+                    wk is not None
+                    and bk is not None
+                    and chess.square_rank(wk) >= 6
+                    and chess.square_rank(bk) <= 1
+                    and white_high >= white_low + 2
+                    and black_low >= black_high + 2
+                ):
+                    return True
+        return False
+
     def _upsert_theme_bank(
         self,
         prototypes: dict[str, np.ndarray],
@@ -375,7 +452,7 @@ class TemplateRecognizer:
         clean_meta = {
             k: v
             for k, v in metadata.items()
-            if k in {"image_width", "image_height", "classes"}
+            if k in {"image_width", "image_height", "classes", "theme"}
         }
         kept: list[_ThemeProfile] = []
         for existing in self._theme_bank:
@@ -387,71 +464,217 @@ class TemplateRecognizer:
         kept.append(_ThemeProfile(prototypes=copied, metadata=clean_meta))
         self._theme_bank = kept[-MAX_THEME_BANK_SIZE:]
 
-    def select_best_theme(self, image: np.ndarray) -> bool:
-        """Switch to a previously learned theme profile if it matches ``image`` better."""
+    def select_best_theme(
+        self,
+        image: np.ndarray,
+        *,
+        allow_builtin: bool = True,
+        force_check: bool = False,
+    ) -> bool:
+        """Switch or adapt piece & empty prototypes to best match ``image``."""
 
-        if not self._theme_bank:
+        atlas = get_builtin_atlas() if allow_builtin else None
+        has_builtin = bool(atlas is not None and atlas.theme_count > 0)
+        if not self._theme_bank and not has_builtin and not self._prototypes:
             return False
 
         saved_prototypes = self._prototypes
         saved_metadata = self._metadata
 
-        def evaluate_current() -> tuple[bool, float, float]:
-            if not self._prototypes or EMPTY_LABEL not in self._prototypes:
-                return False, 0.0, 0.0
-            try:
-                rec = self.recognize(image)
-                occ = self.recognize_occupancy(image)
-                board = chess.Board(f"{rec.board_fen} w - - 0 1")
-            except (RecognitionError, ValueError):
-                return False, 0.0, 0.0
-            back_ranks = int(chess.BB_RANK_1 | chess.BB_RANK_8)
-            valid = (
-                len(board.pieces(chess.KING, chess.WHITE)) == 1
-                and len(board.pieces(chess.KING, chess.BLACK)) == 1
-                and len(board.pieces(chess.PAWN, chess.WHITE)) <= 8
-                and len(board.pieces(chess.PAWN, chess.BLACK)) <= 8
-                and not (int(board.pawns) & back_ranks)
-                and len(board.piece_map()) <= 32
-                and occ.confidence >= 0.72
-                and int(board.occupied) == int(occ.occupied)
-            )
-            score = 0.7 * rec.confidence + 0.3 * occ.confidence
-            return valid, score, rec.confidence
-
         with self.frame_cache(image):
-            cur_valid, cur_score, cur_conf = evaluate_current()
-            if cur_valid and cur_conf >= 0.86:
+            entry = self._get_frame_entry(image)
+            if entry.signatures is None:
+                entry.signatures = self._extract_signatures(entry.canonical)
+            occ_scores, fill_labs = self._get_board_color_features(entry)
+            hl_vis = self._infer_highlighted_visual_pair(entry.squares)
+            live_empty_protos, _lt, _dt, quiet_all = extract_live_empty_context(
+                entry.canonical, entry.signatures, occ_scores, hl_vis
+            )
+            emp_occ_ref = float(np.percentile(occ_scores[quiet_all], 90))
+            occ_hint = [
+                int(i)
+                for i in range(64)
+                if float(occ_scores[i]) >= max(0.09, emp_occ_ref * 1.42)
+            ]
+            army_hint = (
+                self._classify_two_army_colors(fill_labs, occ_hint)
+                if len(occ_hint) >= 2
+                else {}
+            )
+
+            def evaluate_current() -> tuple[bool, float, float, float, int]:
+                if not self._prototypes or EMPTY_LABEL not in self._prototypes:
+                    return False, 0.0, 0.0, 0.0, 64
+                try:
+                    rec = self.recognize(image)
+                    occ = self.recognize_occupancy(image)
+                    board = chess.Board(f"{rec.board_fen} w - - 0 1")
+                except (RecognitionError, ValueError):
+                    return False, 0.0, 0.0, 0.0, 64
+
+                n_pieces = len(board.piece_map())
+                if not (2 <= n_pieces <= 32):
+                    return False, 0.0, 0.0, 0.0, 64
+
+                # Allow checked-king repair when 1 king is temporarily dimmed by red check glow.
+                if (
+                    len(board.pieces(chess.KING, chess.WHITE)) == 0
+                    or len(board.pieces(chess.KING, chess.BLACK)) == 0
+                ) and occ.confidence >= 0.55:
+                    w_bb = int(board.occupied_co[chess.WHITE])
+                    b_bb = int(board.occupied_co[chess.BLACK])
+                    try:
+                        repaired_fen = self.repair_checked_king_board_fen(
+                            image, rec.board_fen, occ.occupied, w_bb, b_bb
+                        )
+                    except TypeError:
+                        repaired_fen = rec.board_fen
+                    if repaired_fen != rec.board_fen:
+                        try:
+                            board = chess.Board(f"{repaired_fen} w - - 0 1")
+                            n_pieces = len(board.piece_map())
+                        except ValueError:
+                            pass
+
+                back_ranks = int(chess.BB_RANK_1 | chess.BB_RANK_8)
+                mismatch_bits = (int(board.occupied) ^ int(occ.occupied)).bit_count()
+                piece_conf = self.occupied_piece_confidence(rec)
+
+                occ_vis_curr = [
+                    v_idx
+                    for v_idx, lbl in enumerate(rec.labels)
+                    if lbl != EMPTY_LABEL
+                ]
+                army_curr = (
+                    self._classify_two_army_colors(fill_labs, occ_vis_curr)
+                    if len(occ_vis_curr) >= 2
+                    else army_hint
+                )
+                color_ok = True
+                color_ratio = 1.0
+                if army_curr:
+                    checked = 0
+                    agreed = 0
+                    for v_idx in occ_vis_curr:
+                        ac = army_curr.get(v_idx)
+                        if ac is not None and ac[1] >= 0.54:
+                            checked += 1
+                            if rec.labels[v_idx].isupper() == (ac[0] == "w"):
+                                agreed += 1
+                    if checked >= 2:
+                        color_ratio = agreed / checked
+                        max_disagree = max(1, int(checked * 0.16))
+                        color_ok = (checked - agreed) <= max_disagree
+
+                valid = (
+                    len(board.pieces(chess.KING, chess.WHITE)) == 1
+                    and len(board.pieces(chess.KING, chess.BLACK)) == 1
+                    and len(board.pieces(chess.PAWN, chess.WHITE)) <= 8
+                    and len(board.pieces(chess.PAWN, chess.BLACK)) <= 8
+                    and not (int(board.pawns) & back_ranks)
+                    and 2 <= n_pieces <= 32
+                    and occ.confidence >= 0.60
+                    and mismatch_bits <= 1
+                    and color_ok
+                )
+                score = (
+                    0.60 * piece_conf
+                    + 0.22 * rec.confidence
+                    + 0.18 * occ.confidence
+                    - 0.05 * mismatch_bits
+                    - max(0.0, 1.0 - color_ratio) * 0.25
+                )
+                return valid, score, piece_conf, rec.confidence, mismatch_bits
+
+            cur_valid, cur_score, cur_pconf, cur_rconf, cur_mm = evaluate_current()
+            if (
+                cur_valid
+                and cur_mm == 0
+                and (
+                    (not force_check and cur_pconf >= 0.78)
+                    or (cur_pconf >= 0.86 and cur_rconf >= 0.85)
+                )
+            ):
                 return False
 
-            best_profile: _ThemeProfile | None = None
+            best_protos: dict[str, np.ndarray] | None = None
+            best_meta: dict[str, object] = {}
             best_score = cur_score if cur_valid else 0.0
-            best_conf = cur_conf if cur_valid else 0.0
+            best_pconf = cur_pconf if cur_valid else 0.0
+            best_rconf = cur_rconf if cur_valid else 0.0
+            margin_needed = 0.025 if cur_valid else 0.0
 
+            def consider(
+                cand_protos: dict[str, np.ndarray],
+                cand_meta: dict[str, object],
+            ) -> None:
+                nonlocal best_protos, best_meta, best_score, best_pconf, best_rconf
+                self._prototypes = cand_protos
+                c_valid, c_score, c_pconf, c_rconf, _c_mm = evaluate_current()
+                if not c_valid or c_pconf < 0.54 or c_rconf < 0.70:
+                    return
+                if c_score > best_score + margin_needed:
+                    best_protos = cand_protos
+                    best_meta = cand_meta
+                    best_score = c_score
+                    best_pconf = c_pconf
+                    best_rconf = c_rconf
+
+            # 1. Try current active piece prototypes with live empty-square refresh
+            # (handles switching board texture while keeping the same piece set).
+            if saved_prototypes and all(lbl in saved_prototypes for lbl in PIECE_LABELS):
+                refreshed_current = {
+                    lbl: arr for lbl, arr in saved_prototypes.items()
+                }
+                refreshed_current[EMPTY_LABEL] = live_empty_protos
+                consider(refreshed_current, dict(saved_metadata))
+
+            # 2. Try user-learned theme bank (both original and live-empty refreshed).
             for profile in reversed(self._theme_bank):
-                self._prototypes = profile.prototypes
-                cand_valid, cand_score, cand_conf = evaluate_current()
-                if not cand_valid or cand_conf < 0.80:
-                    continue
-                if cand_score > best_score + (0.04 if cur_valid else 0.0):
-                    best_profile = profile
-                    best_score = cand_score
-                    best_conf = cand_conf
+                consider(profile.prototypes, profile.metadata)
+                if all(lbl in profile.prototypes for lbl in PIECE_LABELS):
+                    adapted_prof = {
+                        lbl: arr for lbl, arr in profile.prototypes.items()
+                    }
+                    adapted_prof[EMPTY_LABEL] = live_empty_protos
+                    consider(adapted_prof, profile.metadata)
 
-        if best_profile is None or best_conf < 0.80:
+            # 3. Search pre-bundled 100-theme multi-platform sprite & signature atlas.
+            if has_builtin and atlas is not None:
+                assert entry.signatures is not None
+                atlas_candidates = atlas.find_best_theme(
+                    entry.canonical,
+                    entry.signatures,
+                    occ_scores,
+                    army_hint,
+                    hl_vis,
+                    top_k=6,
+                )
+                for theme_name, cand_protos in atlas_candidates:
+                    consider(
+                        cand_protos,
+                        {
+                            "theme": theme_name,
+                            "classes": sorted(cand_protos.keys()),
+                            "missing_classes": [],
+                        },
+                    )
+
+        if best_protos is None or best_pconf < 0.54 or best_rconf < 0.70:
             self._prototypes = saved_prototypes
             self._metadata = saved_metadata
             return False
 
-        self._prototypes = {
-            lbl: arr.copy() for lbl, arr in best_profile.prototypes.items()
-        }
+        self._prototypes = {lbl: arr.copy() for lbl, arr in best_protos.items()}
         self._metadata = {
             **saved_metadata,
-            **best_profile.metadata,
+            **best_meta,
             "orientation": self._orientation,
         }
-        self.save()
+        try:
+            self.save(fsync=False)
+        except OSError:
+            pass
         return True
 
     def set_orientation(
@@ -905,11 +1128,16 @@ class TemplateRecognizer:
             if np.count_nonzero(inside) >= 12:
                 cand = sq36[inside]
                 cand_diff = bg_diff36[inside]
-                if np.median(cand_diff) > 25.0 and np.count_nonzero(cand_diff > 10.0) >= 10:
-                    cand = cand[cand_diff > 10.0]
+                if np.count_nonzero(cand_diff > 11.0) >= 8:
+                    cand = cand[cand_diff > 11.0]
                 pts = cand
             else:
-                pts = sq36[10:26, 10:26].reshape(-1, 3)
+                box_pts = sq36[8:28, 8:28].reshape(-1, 3)
+                box_diff = bg_diff36[8:28, 8:28].reshape(-1)
+                if np.count_nonzero(box_diff > 11.0) >= 8:
+                    pts = box_pts[box_diff > 11.0]
+                else:
+                    pts = sq36[10:26, 10:26].reshape(-1, 3)
 
             order = np.argsort(pts[:, 0])
             lo = int(len(order) * 0.45)
@@ -939,34 +1167,81 @@ class TemplateRecognizer:
         fill_labs: np.ndarray,
         occupied_indices: list[int],
     ) -> dict[int, tuple[str, float]]:
-        """Cluster occupied squares into dark ('b') and light ('w') armies in LAB."""
+        """Cluster occupied squares into dark ('b') and light ('w') armies in 3D CIE LAB."""
 
         if len(occupied_indices) < 2:
             return {}
-        pts = fill_labs[occupied_indices]
-        c_dark = pts[int(np.argmin(pts[:, 0]))].copy()
-        c_light = pts[int(np.argmax(pts[:, 0]))].copy()
+        pts = fill_labs[occupied_indices].astype(np.float32, copy=False)
+        weights = np.array([1.0, 1.15, 1.15], dtype=np.float32)
+        w_pts = pts * weights[None, :]
+
+        # Farthest-pair seeding in 3D LAB handles both lightness and chromatic sets.
+        center = w_pts.mean(axis=0)
+        idx_a = int(np.argmax(np.linalg.norm(w_pts - center[None, :], axis=1)))
+        idx_b = int(np.argmax(np.linalg.norm(w_pts - w_pts[idx_a : idx_a + 1], axis=1)))
+        if idx_a == idx_b:
+            return {}
+
+        c_a = w_pts[idx_a].copy()
+        c_b = w_pts[idx_b].copy()
+        for _ in range(10):
+            d_a = np.linalg.norm(w_pts - c_a[None, :], axis=1)
+            d_b = np.linalg.norm(w_pts - c_b[None, :], axis=1)
+            mask_a = d_a <= d_b
+            if not np.any(mask_a) or np.all(mask_a):
+                break
+            c_a = w_pts[mask_a].mean(axis=0)
+            c_b = w_pts[~mask_a].mean(axis=0)
+
+        # Also check pure L-seeded clustering and pick the cleaner separation.
+        l_dark = w_pts[int(np.argmin(pts[:, 0]))].copy()
+        l_light = w_pts[int(np.argmax(pts[:, 0]))].copy()
         for _ in range(8):
-            d_dark = np.linalg.norm(pts - c_dark, axis=1)
-            d_light = np.linalg.norm(pts - c_light, axis=1)
-            mask_dark = d_dark <= d_light
-            if np.any(mask_dark):
-                c_dark = pts[mask_dark].mean(axis=0)
-            if np.any(~mask_dark):
-                c_light = pts[~mask_dark].mean(axis=0)
+            dl_a = np.linalg.norm(w_pts - l_dark[None, :], axis=1)
+            dl_b = np.linalg.norm(w_pts - l_light[None, :], axis=1)
+            m_l = dl_a <= dl_b
+            if not np.any(m_l) or np.all(m_l):
+                break
+            l_dark = w_pts[m_l].mean(axis=0)
+            l_light = w_pts[~m_l].mean(axis=0)
+
+        def cluster_quality(ca: np.ndarray, cb: np.ndarray) -> float:
+            da = np.linalg.norm(w_pts - ca[None, :], axis=1)
+            db = np.linalg.norm(w_pts - cb[None, :], axis=1)
+            within = float(np.mean(np.minimum(da, db)))
+            between = float(np.linalg.norm(ca - cb))
+            return between / (within + 4.0)
+
+        if cluster_quality(l_dark, l_light) >= cluster_quality(c_a, c_b) * 0.95:
+            c_dark, c_light = l_dark, l_light
+        else:
+            c_dark, c_light = c_a, c_b
+
         if c_dark[0] > c_light[0]:
             c_dark, c_light = c_light, c_dark
 
         l_sep = float(c_light[0] - c_dark[0])
-        if l_sep < 38.0:
+        lab_sep = float(np.linalg.norm(c_light - c_dark))
+        d_dark_all = np.linalg.norm(w_pts - c_dark[None, :], axis=1)
+        d_light_all = np.linalg.norm(w_pts - c_light[None, :], axis=1)
+        within_mean = float(np.mean(np.minimum(d_dark_all, d_light_all)))
+
+        if not (
+            l_sep >= 28.0
+            or (
+                lab_sep >= 28.0
+                and l_sep >= 5.0
+                and lab_sep / (within_mean + 1e-4) >= 2.05
+            )
+        ):
             return {}
 
-        sep_factor = float(np.clip((l_sep - 32.0) / 40.0, 0.0, 1.0))
+        eff_sep = max(l_sep, lab_sep * 0.88)
+        sep_factor = float(np.clip((eff_sep - 22.0) / 38.0, 0.0, 1.0))
         result: dict[int, tuple[str, float]] = {}
-        for v_idx in occupied_indices:
-            vec = fill_labs[v_idx]
-            d_w = float(np.linalg.norm(vec - c_light))
-            d_b = float(np.linalg.norm(vec - c_dark))
+        for pos_i, v_idx in enumerate(occupied_indices):
+            d_w = float(d_light_all[pos_i])
+            d_b = float(d_dark_all[pos_i])
             label = "w" if d_w <= d_b else "b"
             margin = abs(d_b - d_w) / (max(d_w, d_b) + 1e-6)
             conf = float(np.clip((0.35 + 0.65 * margin) * sep_factor, 0.0, 1.0))
@@ -1042,12 +1317,12 @@ class TemplateRecognizer:
         cls,
         image: np.ndarray,
         *,
-        max_plies: int = 4,
+        max_plies: int = 6,
     ) -> OpeningDetection | None:
-        """Infer an exact 0..4 ply opening FEN and orientation on any unknown theme.
+        """Infer an exact 0..6 ply opening FEN and orientation on any unknown theme.
 
         Allows ``duckchess`` to auto-calibrate any new board & piece set from the
-        start of a game — even if 1 to 4 half-moves were already played before
+        start of a game — even if 1 to 6 half-moves were already played before
         the user clicked Sync.
         """
 
@@ -1628,8 +1903,9 @@ class TemplateRecognizer:
         energies = signatures[:, 1].mean(axis=(1, 2)).astype(np.float32, copy=False)
         return cls._is_standard_start_energies(energies)
 
-    @staticmethod
+    @classmethod
     def _snap_board_fullres(
+        cls,
         image: np.ndarray,
         left0: int,
         top0: int,
@@ -1644,10 +1920,10 @@ class TemplateRecognizer:
         ry1 = max(0, top0 - margin)
         rx2 = min(width, left0 + size0 + margin)
         ry2 = min(height, top0 + size0 + margin)
-        roi = cv2.cvtColor(image[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
-        rh, rw = roi.shape
-        dgx = np.clip(np.abs(np.diff(roi, axis=1)), 0.0, 40.0)
-        dgy = np.clip(np.abs(np.diff(roi, axis=0)), 0.0, 40.0)
+        roi_bgr = image[ry1:ry2, rx1:rx2].astype(np.float32)
+        rh, rw = roi_bgr.shape[:2]
+        dgx = np.clip(np.max(np.abs(np.diff(roi_bgr, axis=1)), axis=2), 0.0, 40.0)
+        dgy = np.clip(np.max(np.abs(np.diff(roi_bgr, axis=0)), axis=2), 0.0, 40.0)
         sy1, sy2 = max(0, top0 - ry1), min(rh, top0 + size0 - ry1)
         sx1, sx2 = max(0, left0 - rx1), min(rw, left0 + size0 - rx1)
         prof_x = dgx[sy1:sy2, :].mean(axis=0)
@@ -1660,7 +1936,7 @@ class TemplateRecognizer:
             max_len: int,
         ) -> tuple[float, float]:
             cell0 = approx_size / 8.0
-            rad_pos = max(8, round(inv_scale * 2.5))
+            rad_pos = max(8, min(round(cell0 * 0.34), round(inv_scale * 2.4)))
             rad_cell = max(1.5, inv_scale * 0.5)
             ks = np.arange(1, 8, dtype=np.float32)
             starts = np.arange(
@@ -1690,7 +1966,19 @@ class TemplateRecognizer:
                     continue
                 v_starts = starts[valid]
                 v_lines = lines[valid]
-                peak = p_smooth[v_lines].mean(axis=1)
+                inner_vals = p_smooth[v_lines]
+                inner_med = np.median(inner_vals, axis=1)
+                cap = np.maximum(4.0, inner_med * 1.8)
+                l0 = np.clip(np.rint(v_starts).astype(np.int32), 0, length - 1)
+                l8 = np.clip(
+                    np.rint(v_starts + 8.0 * cell_size).astype(np.int32),
+                    0,
+                    length - 1,
+                )
+                outer_bonus = 0.18 * (
+                    np.minimum(p_smooth[l0], cap) + np.minimum(p_smooth[l8], cap)
+                )
+                peak = np.minimum(inner_vals, cap[:, None]).mean(axis=1) + outer_bonus
                 idx = int(np.argmax(peak))
                 val = float(peak[idx])
                 if val > best_score:
@@ -1704,15 +1992,33 @@ class TemplateRecognizer:
         final_left = max(0, min(width - final_size, round(rx1 + lx_rel)))
         final_top = max(0, min(height - final_size, round(ry1 + ty_rel)))
         final_size = min(final_size, width - final_left, height - final_top)
+
+        # Safeguard against textured/cloud boards where a dark outer border pulls the snap:
+        # never accept a large jump that degrades checkerboard pattern consistency.
+        if abs(final_left - left0) > 6 or abs(final_top - top0) > 6:
+            base_crop = image[top0 : top0 + size0, left0 : left0 + size0]
+            snap_crop = image[
+                final_top : final_top + final_size,
+                final_left : final_left + final_size,
+            ]
+            if (
+                base_crop.shape[0] >= 160
+                and base_crop.shape[1] >= 160
+                and snap_crop.shape[0] >= 160
+                and snap_crop.shape[1] >= 160
+            ):
+                if cls.board_pattern_score(snap_crop) < cls.board_pattern_score(base_crop) * 0.90:
+                    return left0, top0, size0
+
         return final_left, final_top, final_size
 
     @classmethod
     def locate_board(cls, image: np.ndarray) -> BoardRegion | None:
         """Find a digital 8x8 board inside a loose screen selection.
 
-        Users often select the whole browser player instead of the exact board.
-        Combines alternating square-colour consistency with 7 internal grid-line
-        gradient strength, then snaps to exact grid lines at full resolution.
+        Uses rim-isolated perceptual CIE-LAB + BGR tile integrals so large 3D,
+        cartoon or illustrated pieces never mask subtle board tile themes, then
+        snaps to exact grid lines at full resolution.
         """
 
         if image.ndim != 3 or image.shape[2] != 3:
@@ -1721,14 +2027,15 @@ class TemplateRecognizer:
         if min(original_height, original_width) < 160:
             return None
 
-        # Fast path for already tight, nearly square board selections.
+        # Fast path for already tight or dark-bordered nearly square board selections.
         if abs(original_width - original_height) <= max(
-            6, round(max(original_width, original_height) * 0.05)
+            8, round(max(original_width, original_height) * 0.06)
         ):
             raw_score = cls.board_pattern_score(image)
             if raw_score >= 2.2:
-                trimmed = cls._trim_dark_border(image)
-                th, tw = trimmed.shape[:2]
+                x_b, y_b = cls._dark_border_bounds(image)
+                tw = x_b[1] - x_b[0]
+                th = y_b[1] - y_b[0]
                 if (
                     th >= original_height * 0.96
                     and tw >= original_width * 0.96
@@ -1740,8 +2047,22 @@ class TemplateRecognizer:
                         min(original_width, original_height),
                         raw_score,
                     )
+                if (
+                    th >= original_height * 0.85
+                    and tw >= original_width * 0.85
+                    and abs(tw - th) <= max(6, round(min(tw, th) * 0.02))
+                ):
+                    trimmed = image[y_b[0] : y_b[1], x_b[0] : x_b[1]]
+                    trim_score = cls.board_pattern_score(trimmed)
+                    if trim_score >= max(2.4, raw_score):
+                        return BoardRegion(
+                            x_b[0],
+                            y_b[0],
+                            min(tw, th),
+                            trim_score,
+                        )
 
-        scale = min(1.0, 224.0 / max(original_height, original_width))
+        scale = min(1.0, 320.0 / max(original_height, original_width))
         if scale < 1.0:
             sample = cv2.resize(
                 image,
@@ -1757,10 +2078,19 @@ class TemplateRecognizer:
         if minimum_side < 44:
             return None
 
-        gray_s = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        gx = np.abs(np.diff(gray_s, axis=1))
-        gy = np.abs(np.diff(gray_s, axis=0))
-        channels = sample.astype(np.float32)
+        lab_s = cv2.cvtColor(sample, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_s[:, :, 1] *= 1.35
+        lab_s[:, :, 2] *= 1.35
+        bgr_s = sample.astype(np.float32)
+        gx = np.maximum(
+            np.max(np.abs(np.diff(bgr_s, axis=1)), axis=2),
+            np.linalg.norm(np.diff(lab_s, axis=1), axis=2),
+        )
+        gy = np.maximum(
+            np.max(np.abs(np.diff(bgr_s, axis=0)), axis=2),
+            np.linalg.norm(np.diff(lab_s, axis=0), axis=2),
+        )
+        channels = 0.45 * bgr_s + 0.55 * lab_s
         integrals = [cv2.integral(channels[:, :, channel]) for channel in range(3)]
         gx_int = cv2.integral(gx)
         gy_int = cv2.integral(gy)
@@ -1781,25 +2111,41 @@ class TemplateRecognizer:
             by2 = by[:, None]
             bs2 = bs[:, None]
             cell = bs2 / 8.0
-            inset = np.maximum(1, np.rint(cell * 0.14))
-            x1 = np.rint(bx2 + columns * cell + inset).astype(np.int32)
-            x2 = np.rint(bx2 + (columns + 1) * cell - inset).astype(np.int32)
-            y1 = np.rint(by2 + rows * cell + inset).astype(np.int32)
-            y2 = np.rint(by2 + (rows + 1) * cell - inset).astype(np.int32)
-            areas = np.maximum(1, (x2 - x1) * (y2 - y1))
-            colors = np.stack(
-                [
-                    (
-                        integral[y2, x2]
-                        - integral[y1, x2]
-                        - integral[y2, x1]
-                        + integral[y1, x1]
-                    )
-                    / areas
-                    for integral in integrals
-                ],
-                axis=2,
-            )
+            inset_out = np.maximum(1, np.rint(cell * 0.06))
+            x1 = np.rint(bx2 + columns * cell + inset_out).astype(np.int32)
+            x2 = np.rint(bx2 + (columns + 1) * cell - inset_out).astype(np.int32)
+            y1 = np.rint(by2 + rows * cell + inset_out).astype(np.int32)
+            y2 = np.rint(by2 + (rows + 1) * cell - inset_out).astype(np.int32)
+            area_out = np.maximum(1, (x2 - x1) * (y2 - y1))
+
+            # Inner piece box subtracted in O(1) via integral table so piece bodies
+            # in the middle of occupied squares do not contaminate tile colours.
+            inset_in = np.maximum(2, np.rint(cell * 0.25))
+            ix1 = np.minimum(x2, np.rint(bx2 + columns * cell + inset_in).astype(np.int32))
+            ix2 = np.maximum(ix1, np.rint(bx2 + (columns + 1) * cell - inset_in).astype(np.int32))
+            iy1 = np.minimum(y2, np.rint(by2 + rows * cell + inset_in).astype(np.int32))
+            iy2 = np.maximum(iy1, np.rint(by2 + (rows + 1) * cell - inset_in).astype(np.int32))
+            area_in = np.maximum(0, (ix2 - ix1) * (iy2 - iy1))
+            use_rim = (area_out - area_in) >= 8
+            eff_area = np.where(use_rim, np.maximum(1, area_out - area_in), area_out)
+
+            ch_means: list[np.ndarray] = []
+            for integral in integrals:
+                sum_out = (
+                    integral[y2, x2]
+                    - integral[y1, x2]
+                    - integral[y2, x1]
+                    + integral[y1, x1]
+                )
+                sum_in = (
+                    integral[iy2, ix2]
+                    - integral[iy1, ix2]
+                    - integral[iy2, ix1]
+                    + integral[iy1, ix1]
+                )
+                ch_means.append(np.where(use_rim, sum_out - sum_in, sum_out) / eff_area)
+            colors = np.stack(ch_means, axis=2)
+
             c_light = colors[:, light_parity]
             c_dark = colors[:, ~light_parity]
             if use_median:
@@ -1862,41 +2208,43 @@ class TemplateRecognizer:
             ) / np.maximum(1, (bs - 1) * bs)
             grid_ratio = 0.5 * (v_band / (total_gx + 2.0) + h_band / (total_gy + 2.0))
 
-            raw = between / (5.0 + w_comb)
+            raw = between / (4.5 + w_comb)
             score = raw * np.clip(grid_ratio, 0.5, 2.5)
 
-            if use_median:
-                axis = (first_color - second_color) / np.maximum(between[:, None], 1e-6)
-                r0_l = colors[:, (0, 2, 4, 6), :].mean(axis=1)
-                r0_d = colors[:, (1, 3, 5, 7), :].mean(axis=1)
-                r0_proj = np.sum((r0_l - r0_d) * axis, axis=1)
-                r7_l = colors[:, (57, 59, 61, 63), :].mean(axis=1)
-                r7_d = colors[:, (56, 58, 60, 62), :].mean(axis=1)
-                r7_proj = np.sum((r7_l - r7_d) * axis, axis=1)
-                c0_l = colors[:, (0, 16, 32, 48), :].mean(axis=1)
-                c0_d = colors[:, (8, 24, 40, 56), :].mean(axis=1)
-                c0_proj = np.sum((c0_l - c0_d) * axis, axis=1)
-                c7_l = colors[:, (15, 31, 47, 63), :].mean(axis=1)
-                c7_d = colors[:, (7, 23, 39, 55), :].mean(axis=1)
-                c7_proj = np.sum((c7_l - c7_d) * axis, axis=1)
-                min_edge_proj = np.minimum(
-                    np.minimum(r0_proj, r7_proj),
-                    np.minimum(c0_proj, c7_proj),
-                )
-                edge_factor = np.where(
-                    min_edge_proj >= between * 0.25,
-                    1.0,
-                    np.where(min_edge_proj >= between * 0.10, 0.55, 0.20),
-                )
-                score = score * edge_factor
+            axis = (first_color - second_color) / np.maximum(between[:, None], 1e-6)
+            r0_l = colors[:, (0, 2, 4, 6), :].mean(axis=1)
+            r0_d = colors[:, (1, 3, 5, 7), :].mean(axis=1)
+            r0_proj = np.sum((r0_l - r0_d) * axis, axis=1)
+            r7_l = colors[:, (57, 59, 61, 63), :].mean(axis=1)
+            r7_d = colors[:, (56, 58, 60, 62), :].mean(axis=1)
+            r7_proj = np.sum((r7_l - r7_d) * axis, axis=1)
+            c0_l = colors[:, (0, 16, 32, 48), :].mean(axis=1)
+            c0_d = colors[:, (8, 24, 40, 56), :].mean(axis=1)
+            c0_proj = np.sum((c0_l - c0_d) * axis, axis=1)
+            c7_l = colors[:, (15, 31, 47, 63), :].mean(axis=1)
+            c7_d = colors[:, (7, 23, 39, 55), :].mean(axis=1)
+            c7_proj = np.sum((c7_l - c7_d) * axis, axis=1)
+            min_edge_proj = np.minimum(
+                np.minimum(r0_proj, r7_proj),
+                np.minimum(c0_proj, c7_proj),
+            )
+            edge_factor = np.where(
+                min_edge_proj >= between * 0.24,
+                1.0,
+                np.where(min_edge_proj >= between * 0.08, 0.55, 0.18),
+            )
+            score = score * edge_factor
 
             return score, raw, between
 
         top_candidates: list[tuple[float, int, int, int]] = []
-        size_step = max(4, round(minimum_side / 40))
-        minimum_candidate = max(44, round(minimum_side * 0.28))
-        for size in range(minimum_candidate, minimum_side + 1, size_step):
-            position_step = max(3, round(size / 14))
+        size_step = max(4, round(minimum_side / 44))
+        minimum_candidate = max(44, round(minimum_side * 0.26))
+        sizes_to_scan = list(range(minimum_candidate, minimum_side + 1, size_step))
+        if sizes_to_scan and sizes_to_scan[-1] != minimum_side:
+            sizes_to_scan.append(minimum_side)
+        for size in sizes_to_scan:
+            position_step = max(3, round(size / 15))
             x_values = np.arange(0, width - size + 1, position_step, dtype=np.int32)
             y_values = np.arange(0, height - size + 1, position_step, dtype=np.int32)
             if x_values.size == 0 or y_values.size == 0:
@@ -1917,12 +2265,14 @@ class TemplateRecognizer:
         top_candidates.sort(reverse=True)
 
         best_fine: tuple[float, float, float, int, int, int] | None = None
-        for _wscore, cx, cy, cs in top_candidates[:3]:
-            pr = max(4, round(cs / 12))
+        for _wscore, cx, cy, cs in top_candidates[:5]:
+            pr = max(4, round(cs / 11))
             sr = max(4, size_step * 2)
             s_vals = np.arange(
                 max(44, cs - sr), min(minimum_side, cs + sr) + 1, 2, dtype=np.int32
             )
+            if cs + sr >= minimum_side - 1 and (s_vals.size == 0 or s_vals[-1] != minimum_side):
+                s_vals = np.append(s_vals, np.int32(minimum_side))
             cands: list[np.ndarray] = []
             for s in s_vals:
                 ys = np.arange(max(0, cy - pr), min(height - s, cy + pr) + 1, 2, dtype=np.int32)
@@ -1938,13 +2288,13 @@ class TemplateRecognizer:
                 continue
             arr = np.vstack(cands)
             score, _raw, _between = eval_boxes(arr[:, 0], arr[:, 1], arr[:, 2], use_median=False)
-            weighted = score * ((arr[:, 2] / minimum_side) ** 0.5)
-            top_k = np.argsort(weighted)[-24:]
+            weighted = score * ((arr[:, 2] / minimum_side) ** 1.2)
+            top_k = np.argsort(weighted)[-28:]
             sub = arr[top_k]
             m_score, m_raw, m_between = eval_boxes(
                 sub[:, 0], sub[:, 1], sub[:, 2], use_median=True
             )
-            m_weighted = m_score * ((sub[:, 2] / minimum_side) ** 0.5)
+            m_weighted = m_score * ((sub[:, 2] / minimum_side) ** 1.2)
             bi = int(np.argmax(m_weighted))
             cand = (
                 float(m_weighted[bi]),
@@ -1957,7 +2307,7 @@ class TemplateRecognizer:
             if best_fine is None or cand[0] > best_fine[0]:
                 best_fine = cand
 
-        if best_fine is None or best_fine[1] < 1.5 or best_fine[2] < 16.0:
+        if best_fine is None or best_fine[1] < 1.05 or best_fine[2] < 8.5:
             return None
 
         _w, raw_conf, sep, fx, fy, fs = best_fine
@@ -1977,7 +2327,7 @@ class TemplateRecognizer:
             raw_conf = float(m_raw[bi])
             sep = float(m_between[bi])
             fx, fy, fs = int(arr1[bi, 0]), int(arr1[bi, 1]), int(arr1[bi, 2])
-            if raw_conf < 1.5 or sep < 16.0:
+            if raw_conf < 1.05 or sep < 8.5 or float(m_score[bi]) < 0.85:
                 return None
 
         inverse_scale = 1.0 / scale
@@ -2011,7 +2361,7 @@ class TemplateRecognizer:
 
     @classmethod
     def board_pattern_score(cls, image: np.ndarray) -> float:
-        """Fast validation score for a cached board crop."""
+        """Fast validation score for a cached board crop using tile rim colours."""
 
         sample_size = 256
         canonical = cv2.resize(
@@ -2019,14 +2369,23 @@ class TemplateRecognizer:
             (sample_size, sample_size),
             interpolation=cv2.INTER_AREA,
         )
+        lab = cv2.cvtColor(canonical, cv2.COLOR_BGR2LAB).astype(np.float32)
+        blended = 0.5 * canonical.astype(np.float32) + 0.5 * lab
         step = sample_size // 8
+        rim_mask = np.ones((step, step), dtype=bool)
+        rim_mask[:2, :] = False
+        rim_mask[-2:, :] = False
+        rim_mask[:, :2] = False
+        rim_mask[:, -2:] = False
+        rim_mask[8:24, 8:24] = False
+
         colors = np.array(
             [
                 np.median(
-                    canonical[
+                    blended[
                         row * step : (row + 1) * step,
                         col * step : (col + 1) * step,
-                    ].reshape(-1, 3),
+                    ][rim_mask],
                     axis=0,
                 )
                 for row in range(8)
@@ -2047,9 +2406,9 @@ class TemplateRecognizer:
             ]
         )
         between = float(np.linalg.norm(bases[0] - bases[1]))
-        return between / (5.0 + float(within))
+        return between / (4.5 + float(within))
 
-    def save(self) -> None:
+    def save(self, *, fsync: bool = True) -> None:
         if not self._prototypes:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -2087,7 +2446,8 @@ class TemplateRecognizer:
                     **arrays,
                 )
                 temporary.flush()
-                os.fsync(temporary.fileno())
+                if fsync:
+                    os.fsync(temporary.fileno())
             os.replace(temporary_path, self._path)
         finally:
             if temporary_path is not None and temporary_path.exists():
@@ -2162,18 +2522,13 @@ class TemplateRecognizer:
         return cv2.resize(image, (BOARD_SIZE, BOARD_SIZE), interpolation=cv2.INTER_AREA)
 
     @staticmethod
-    def _trim_dark_border(image: np.ndarray) -> np.ndarray:
-        """Remove a small dark website margin accidentally included in a crop.
-
-        A board remains bright across most pixels of every row and column, while
-        Lichess's page gutters and selection overlay are nearly black. Trimming
-        only when the detected content occupies at least 80% of both axes keeps
-        this conservative for darker board themes.
-        """
-
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        column_content = np.mean(gray, axis=0) > 60.0
-        row_content = np.mean(gray, axis=1) > 60.0
+    def _dark_border_bounds(
+        image: np.ndarray,
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        height, width = image.shape[:2]
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        column_content = (np.mean(gray, axis=0) > 55.0) | (np.std(gray, axis=0) > 16.0)
+        row_content = (np.mean(gray, axis=1) > 55.0) | (np.std(gray, axis=1) > 16.0)
 
         def bounds(mask: np.ndarray) -> tuple[int, int] | None:
             indices = np.flatnonzero(mask)
@@ -2184,15 +2539,19 @@ class TemplateRecognizer:
         x_bounds = bounds(column_content)
         y_bounds = bounds(row_content)
         if x_bounds is None or y_bounds is None:
-            return image
-
+            return (0, width), (0, height)
         left, right = x_bounds
         top, bottom = y_bounds
-        detected_width = right - left
-        detected_height = bottom - top
+        if (right - left) < width * 0.8 or (bottom - top) < height * 0.8:
+            return (0, width), (0, height)
+        return (left, right), (top, bottom)
+
+    @classmethod
+    def _trim_dark_border(cls, image: np.ndarray) -> np.ndarray:
+        """Remove a small dark website margin accidentally included in a crop."""
+
         height, width = image.shape[:2]
-        if detected_width < width * 0.8 or detected_height < height * 0.8:
-            return image
+        (left, right), (top, bottom) = cls._dark_border_bounds(image)
         if left == 0 and right == width and top == 0 and bottom == height:
             return image
         return image[top:bottom, left:right]

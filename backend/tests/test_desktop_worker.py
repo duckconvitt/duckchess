@@ -1617,3 +1617,85 @@ def test_sync_game_auto_learns_new_theme_even_after_opening_moves_played(
     finally:
         worker.close()
         app.processEvents()
+
+
+def test_sync_game_recognizes_midgame_on_uncalibrated_switched_themes_from_builtin_atlas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from tests.test_universal_themes import _render_from_atlas
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    calibration_path = tmp_path / "fresh_zero_cal.npz"
+
+    pos_a = chess.Board("r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7")
+    board_a = _render_from_atlas(
+        pos_a,
+        "lichess:merida",
+        (170, 204, 228),
+        (88, 128, 166),
+        textured=True,
+        highlighted=("e8", "g8"),
+    )
+    scene_a = np.full((800, 1280, 3), (34, 36, 38), dtype=np.uint8)
+    scene_a[112:688, 200:776] = board_a
+
+    pos_b = chess.Board("2kr1b1r/ppp1pppp/qn3n2/8/3P4/2NQ4/PPP2PPP/R1B1K2R w - - 0 10")
+    board_b = _render_from_atlas(
+        pos_b,
+        "chesscom:cases",
+        (228, 228, 230),
+        (124, 120, 118),
+        textured=True,
+        highlighted=("d7", "b6"),
+    )
+    scene_b = np.full((800, 1280, 3), (34, 36, 38), dtype=np.uint8)
+    scene_b[112:688, 200:776] = board_b
+
+    live_scene = {"img": scene_a}
+    monkeypatch.setattr(worker_module, "StockfishService", FakeEngine)
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab_monitors",
+        staticmethod(
+            lambda _capturer: [
+                ({"left": 0, "top": 0, "width": 1280, "height": 800}, live_scene["img"].copy())
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab",
+        staticmethod(
+            lambda _capturer, reg: live_scene["img"][
+                reg.top : reg.top + reg.height, reg.left : reg.left + reg.width
+            ].copy()
+        ),
+    )
+
+    config = settings.model_copy(
+        update={
+            "calibration_path": calibration_path,
+            "stable_frames": 2,
+            "stable_threshold": 1.8,
+        }
+    )
+    worker = DesktopAnalyzerWorker(config)
+    states: list[dict] = []
+    worker.signals.state_changed.connect(states.append)
+
+    try:
+        worker.sync_game()
+        wait_until(lambda: any(item.get("board_fen") == pos_a.board_fen() for item in states))
+        assert states[-1]["board_fen"] == pos_a.board_fen()
+
+        # User changes both piece set (merida -> cases) and board theme (wood -> marble) midgame!
+        live_scene["img"] = scene_b
+        worker.sync_game()
+        wait_until(lambda: any(item.get("board_fen") == pos_b.board_fen() for item in states))
+        assert states[-1]["board_fen"] == pos_b.board_fen()
+    finally:
+        worker.close()
+        app.processEvents()
+

@@ -423,7 +423,7 @@ def _recognize_board_image(
         board_frame = image
 
     starting_board = chess.Board()
-    opening = recognizer.infer_opening_position(board_frame, max_plies=4)
+    opening = recognizer.infer_opening_position(board_frame, max_plies=6)
     if opening is not None:
         already_matches = False
         if recognizer.calibrated:
@@ -474,33 +474,26 @@ def _recognize_board_image(
             "turn": "white",
         }
 
-    recognizer.select_best_theme(board_frame)
+    recognizer._orientation = preferred_orientation
+    recognizer.select_best_theme(board_frame, force_check=True)
 
     if not recognizer.calibrated:
         raise RecognitionError(
-            "Chưa có mẫu quân cờ cho giao diện này. Hãy mở bàn cờ ở đầu ván (0–2 nước đầu) rồi chụp hoặc đồng bộ lần đầu."
+            "Chưa có mẫu quân cờ cho giao diện này. Hãy mở bàn cờ ở đầu ván (0–3 nước đầu) rồi chụp hoặc đồng bộ lần đầu."
         )
 
-    recognizer._orientation = preferred_orientation
     with recognizer.frame_cache(board_frame):
         recognition = recognizer.recognize(board_frame)
         colors = recognizer.recognize_piece_colors(board_frame)
 
-    if colors.confidence >= 0.80:
-        upper_ranks = int(chess.BB_RANK_6 | chess.BB_RANK_7 | chess.BB_RANK_8)
-        lower_ranks = int(chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_3)
-        white_high = (int(colors.white) & upper_ranks).bit_count()
-        white_low = (int(colors.white) & lower_ranks).bit_count()
-        black_low = (int(colors.black) & lower_ranks).bit_count()
-        black_high = (int(colors.black) & upper_ranks).bit_count()
-        if white_high >= 10 and black_low >= 10 and white_low <= 2 and black_high <= 2:
-            flipped: Literal["white", "black"] = (
-                "black" if recognizer.orientation == "white" else "white"
-            )
-            recognizer._orientation = flipped
-            with recognizer.frame_cache(board_frame):
-                recognition = recognizer.recognize(board_frame)
-                colors = recognizer.recognize_piece_colors(board_frame)
+    if recognizer.should_flip_orientation(colors, recognition.board_fen):
+        flipped: Literal["white", "black"] = (
+            "black" if recognizer.orientation == "white" else "white"
+        )
+        recognizer._orientation = flipped
+        with recognizer.frame_cache(board_frame):
+            recognition = recognizer.recognize(board_frame)
+            colors = recognizer.recognize_piece_colors(board_frame)
 
     if recognition.confidence < 0.50:
         raise RecognitionError(

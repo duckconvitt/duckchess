@@ -7,7 +7,16 @@ from typing import Any
 import chess
 import mss
 from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QCloseEvent,
+    QDesktopServices,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QPixmap,
+)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,11 +27,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QStyle,
+    QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -202,7 +214,12 @@ class SingleInstanceGuard(QObject):
 
 
 class DesktopMainWindow(QMainWindow):
-    def __init__(self, *, auto_check_updates: bool | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        auto_check_updates: bool | None = None,
+        enable_tray: bool = False,
+    ) -> None:
         super().__init__()
         self.setWindowTitle("duckchess — Desktop Analyzer")
         logo_path = _resolve_logo_path()
@@ -248,6 +265,14 @@ class DesktopMainWindow(QMainWindow):
         self._current_orientation: str = "white"
         self._minimized_for_sync = False
         self._restore_visible_after_sync = False
+        self._tray_enabled = bool(enable_tray)
+        self._force_quit = False
+        self._shutdown_complete = False
+        self._hidden_to_tray = False
+        self._tray_notified_once = False
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._tray_toggle_run_action: QAction | None = None
         self._elo_debounce_timer = QTimer(self)
         self._elo_debounce_timer.setSingleShot(True)
         self._elo_debounce_timer.setInterval(120)
@@ -259,6 +284,8 @@ class DesktopMainWindow(QMainWindow):
         self._sync_restore_timer.timeout.connect(self._restore_from_sync_minimize)
 
         self._build_ui()
+        if self._tray_enabled:
+            self._setup_system_tray()
         self._connect_signals()
         self._restore_settings()
         self._status_changed(
@@ -534,6 +561,16 @@ class DesktopMainWindow(QMainWindow):
             "xuất hiện trong video. Tắt để ẩn chúng khỏi mọi bản ghi/chụp màn hình."
         )
         card_layout.addWidget(self.demo_record_checkbox)
+
+        self.close_to_tray_checkbox = QCheckBox(
+            "Chạy dưới khay hệ thống khi bấm nút đóng (X)"
+        )
+        self.close_to_tray_checkbox.setChecked(True)
+        self.close_to_tray_checkbox.setToolTip(
+            "Khi bấm nút đóng (X), duckchess sẽ thu nhỏ xuống khay hệ thống ở góc phải "
+            "Taskbar để tiếp tục vẽ gợi ý nền. Chuột phải biểu tượng khay hệ thống chọn Thoát hẳn để tắt."
+        )
+        card_layout.addWidget(self.close_to_tray_checkbox)
 
         update_caption = QLabel("CẬP NHẬT PHIÊN BẢN")
         update_caption.setObjectName("eyebrow")
@@ -844,6 +881,7 @@ class DesktopMainWindow(QMainWindow):
         self.overlay_checkbox.toggled.connect(self._overlay_toggled)
         self.eval_bar_checkbox.toggled.connect(self._eval_bar_toggled)
         self.demo_record_checkbox.toggled.connect(self._demo_record_toggled)
+        self.close_to_tray_checkbox.toggled.connect(self._close_to_tray_toggled)
         self.auto_update_checkbox.toggled.connect(self._auto_update_toggled)
         self.check_update_button.clicked.connect(self._manual_check_updates)
         self.update_details_button.clicked.connect(self._open_update_dialog)
@@ -866,6 +904,79 @@ class DesktopMainWindow(QMainWindow):
         signals.error.connect(self._show_error)
         signals.running_changed.connect(self._running_changed)
 
+    def _setup_system_tray(self) -> None:
+        logo_path = _resolve_logo_path()
+        icon = (
+            QIcon(str(logo_path))
+            if logo_path is not None
+            else self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        )
+        if icon.isNull():
+            icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("duckchess — Desktop Analyzer")
+
+        menu = QMenu(self)
+        menu.setStyleSheet(STYLESHEET)
+
+        open_action = menu.addAction("Mở duckchess")
+        open_action.triggered.connect(self.restore_from_tray)
+
+        sync_action = menu.addAction("↻ Đồng bộ ván đấu")
+        sync_action.triggered.connect(self._sync_game)
+
+        toggle_run_action = menu.addAction("Tiếp tục theo dõi")
+        toggle_run_action.triggered.connect(self._toggle_tracking_from_tray)
+
+        settings_action = menu.addAction("⚙ Cài đặt")
+        settings_action.triggered.connect(self._open_settings_from_tray)
+
+        menu.addSeparator()
+
+        quit_action = menu.addAction("Thoát hẳn")
+        quit_action.triggered.connect(self.quit_application)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            tray.show()
+
+        self._tray_icon = tray
+        self._tray_menu = menu
+        self._tray_toggle_run_action = toggle_run_action
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in {
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        }:
+            self.restore_from_tray()
+
+    def _open_settings_from_tray(self) -> None:
+        self.restore_from_tray()
+        self._open_settings()
+
+    def _toggle_tracking_from_tray(self) -> None:
+        if self._running:
+            self._worker.pause_capture()
+        elif self._region is not None and self._calibrated:
+            self._worker.start_capture()
+        else:
+            self._sync_game()
+
+    def _close_to_tray_toggled(self, checked: bool) -> None:
+        self._settings.setValue("window/close_to_tray", bool(checked))
+
+    def restore_from_tray(self) -> None:
+        self._hidden_to_tray = False
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
     def _tab_changed(self, index: int) -> None:
         if index == 1:
             self.play_tab.on_tab_activated()
@@ -877,6 +988,11 @@ class DesktopMainWindow(QMainWindow):
         self._clear_overlay()
         if self._settings_dialog is not None and self._settings_dialog.isVisible():
             self._settings_dialog.hide()
+        if self._hidden_to_tray:
+            self._minimized_for_sync = False
+            self._restore_visible_after_sync = False
+            self._worker.sync_game(exclude_region=None)
+            return
         was_visible = self.isVisible() and not self.isMinimized()
         self._minimized_for_sync = True
         self._restore_visible_after_sync = was_visible
@@ -917,7 +1033,7 @@ class DesktopMainWindow(QMainWindow):
         if self._overlay is not None:
             self._overlay.set_board_geometry(logical_rect)
         self._restore_from_sync_minimize()
-        if not self.isMinimized():
+        if not self.isMinimized() and not self._hidden_to_tray:
             win_phys = self._to_physical_region(self.frameGeometry())
             overlaps = not (
                 win_phys.left + win_phys.width <= left
@@ -1214,6 +1330,10 @@ class DesktopMainWindow(QMainWindow):
 
     def _running_changed(self, running: bool) -> None:
         self._running = running
+        if self._tray_toggle_run_action is not None:
+            self._tray_toggle_run_action.setText(
+                "Tạm dừng theo dõi" if running else "Tiếp tục theo dõi"
+            )
         if not running and not self._is_player_turn():
             self.board.set_best_move(None)
             self._clear_overlay()
@@ -1284,6 +1404,10 @@ class DesktopMainWindow(QMainWindow):
         if hasattr(self._worker, "set_demo_recording_mode"):
             self._worker.set_demo_recording_mode(bool(demo_enabled))
         self._ensure_overlay().set_exclude_from_capture(not bool(demo_enabled))
+        close_to_tray = self._settings.value("window/close_to_tray", True, type=bool)
+        self.close_to_tray_checkbox.blockSignals(True)
+        self.close_to_tray_checkbox.setChecked(bool(close_to_tray))
+        self.close_to_tray_checkbox.blockSignals(False)
         auto_update_enabled = self._settings.value("update/auto_check", True, type=bool)
         self.auto_update_checkbox.blockSignals(True)
         self.auto_update_checkbox.setChecked(bool(auto_update_enabled))
@@ -1344,15 +1468,45 @@ class DesktopMainWindow(QMainWindow):
         self._worker.reset_game(saved_game_fen, orientation=self._orientation())
 
     def _activate_from_second_launch(self) -> None:
-        if self.isMinimized():
-            self.showNormal()
-        else:
-            self.show()
-        self.raise_()
-        self.activateWindow()
+        self.restore_from_tray()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _should_hide_to_tray(self) -> bool:
+        return (
+            not self._force_quit
+            and self._tray_enabled
+            and self._tray_icon is not None
+            and self.close_to_tray_checkbox.isChecked()
+        )
+
+    def _hide_to_tray(self) -> None:
         self._settings.setValue("windowGeometry", self.saveGeometry())
+        if self._settings_dialog is not None and self._settings_dialog.isVisible():
+            self._settings_dialog.hide()
+        if self._update_dialog is not None and self._update_dialog.isVisible():
+            self._update_dialog.close()
+        self._hidden_to_tray = True
+        self.hide()
+        if (
+            not self._tray_notified_once
+            and self._tray_icon is not None
+            and self._tray_icon.isVisible()
+        ):
+            self._tray_notified_once = True
+            self._tray_icon.showMessage(
+                "duckchess vẫn đang chạy nền",
+                "Ứng dụng đã thu xuống khay hệ thống. Nhấp vào biểu tượng để mở lại hoặc chuột phải chọn Thoát hẳn.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+
+    def shutdown_for_quit(self) -> None:
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
+        self._force_quit = True
+        self._hidden_to_tray = False
+        if not self.isHidden():
+            self._settings.setValue("windowGeometry", self.saveGeometry())
         self._sync_dispatch_timer.stop()
         self._sync_restore_timer.stop()
         self._update_timer.stop()
@@ -1369,8 +1523,31 @@ class DesktopMainWindow(QMainWindow):
             self._overlay.close()
             self._overlay.deleteLater()
             self._overlay = None
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+            self._tray_icon.deleteLater()
+            self._tray_icon = None
+        if self._tray_menu is not None:
+            self._tray_menu.close()
+            self._tray_menu.deleteLater()
+            self._tray_menu = None
         self.play_tab.close_worker()
         self._worker.close()
+
+    def quit_application(self) -> None:
+        self._force_quit = True
+        self.shutdown_for_quit()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._should_hide_to_tray():
+            self._hide_to_tray()
+            event.ignore()
+            return
+        self.shutdown_for_quit()
         event.accept()
 
 
@@ -1509,6 +1686,31 @@ QSlider::handle:horizontal {
     border-radius: 7px;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QMenu {
+    background: #171b14;
+    color: #e8ebe2;
+    border: 1px solid #3b4729;
+    border-radius: 8px;
+    padding: 5px;
+    font-family: "Segoe UI";
+    font-size: 13px;
+}
+QMenu::item {
+    padding: 7px 18px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background: #303925;
+    color: #d9ff61;
+}
+QMenu::item:disabled {
+    color: #697064;
+}
+QMenu::separator {
+    height: 1px;
+    background: #2a3025;
+    margin: 4px 8px;
+}
 """
 
 
@@ -1526,8 +1728,13 @@ def run() -> int:
     instance_guard = SingleInstanceGuard()
     if not instance_guard.acquire():
         return 0
-    window = DesktopMainWindow()
+    tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+    if tray_available:
+        app.setQuitOnLastWindowClosed(False)
+    window = DesktopMainWindow(enable_tray=tray_available)
     instance_guard.activation_requested.connect(window._activate_from_second_launch)
+    app.aboutToQuit.connect(window.shutdown_for_quit)
+    app.commitDataRequest.connect(lambda _manager: window.shutdown_for_quit())
     # QApplication must retain these objects for the full event loop.
     app._instance_guard = instance_guard  # type: ignore[attr-defined]
     app._main_window = window  # type: ignore[attr-defined]

@@ -38,6 +38,10 @@ New-Item -ItemType Directory -Force -Path $distPath, $workPath, $specPath | Out-
 
 $iconPath = Join-Path $projectRoot 'duckchess.ico'
 $logoAssetPath = Join-Path $projectRoot 'backend\app\desktop\assets\duckchess-logo.png'
+$themeAtlasPath = Join-Path $projectRoot 'backend\app\vision\assets\builtin_themes.npz'
+if (-not (Test-Path -LiteralPath $themeAtlasPath)) {
+    throw "Built-in theme atlas not found at $themeAtlasPath. Run scripts\build_theme_atlas.py first."
+}
 $arguments = @(
     '-m', 'PyInstaller',
     '--noconfirm',
@@ -55,6 +59,7 @@ $arguments = @(
     '--add-data', "$(Join-Path $stockfishRoot 'AUTHORS');licenses\stockfish",
     '--add-data', "$(Join-Path $stockfishRoot 'src');stockfish-source",
     '--add-data', "$logoAssetPath;app\desktop\assets",
+    '--add-data', "$themeAtlasPath;app\vision\assets",
     $entryPath
 )
 
