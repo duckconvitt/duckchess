@@ -17,7 +17,43 @@ SQUARE_SIZE = 72
 SHIFT_PAD = 3
 INNER_SIZE = SIGNATURE_SIZE - 2 * SHIFT_PAD
 INNER_DIM = 2 * INNER_SIZE * INNER_SIZE
+WOOD_GRAIN_DEADZONE = 0.011
 _REF_GRAYS = (224.0, 132.0, 54.0)
+_CORAL_CHECK_BGR = np.array([84.0, 94.0, 236.0], dtype=np.float32)
+_RADIAL_CHECK_BGR = np.array([80.0, 90.0, 240.0], dtype=np.float32)
+
+
+def build_check_glow_tiles(
+    light_tiles: list[np.ndarray],
+    dark_tiles: list[np.ndarray],
+    size: int = SQUARE_SIZE,
+) -> list[np.ndarray]:
+    """Synthesize solid coral-red and radial red check-halo background tiles."""
+
+    coords = (np.arange(size, dtype=np.float32) + 0.5 - size * 0.5) / (size * 0.5)
+    gx, gy = np.meshgrid(coords, coords)
+    radius = np.sqrt(gx * gx + gy * gy)
+    fade = np.clip((radius - 0.18) / 0.78, 0.0, 1.0)
+    radial_alpha = ((1.0 - fade) ** 1.5)[:, :, None] * 0.82
+
+    glow_tiles: list[np.ndarray] = []
+    for tiles in (light_tiles, dark_tiles):
+        if not tiles:
+            continue
+        base = tiles[0].astype(np.float32)
+        if base.shape[:2] != (size, size):
+            base = cv2.resize(base, (size, size), interpolation=cv2.INTER_AREA)
+        solid_coral = np.clip(base * 0.38 + _CORAL_CHECK_BGR * 0.62, 0.0, 255.0).astype(
+            np.uint8
+        )
+        radial_halo = np.clip(
+            base * (1.0 - radial_alpha) + _RADIAL_CHECK_BGR * radial_alpha,
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        glow_tiles.append(solid_coral)
+        glow_tiles.append(radial_halo)
+    return glow_tiles
 
 
 def _resolve_atlas_path() -> Path | None:
@@ -42,6 +78,9 @@ def compute_square_signature(square_bgr: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32) * (1.0 / 255.0)
     blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=3.0)
     local_contrast = gray - blurred
+    local_contrast = np.where(
+        np.abs(local_contrast) <= WOOD_GRAIN_DEADZONE, 0.0, local_contrast
+    )
     signed_edges = cv2.resize(
         np.clip(local_contrast * 4.0 + 0.5, 0.0, 1.0),
         (SIGNATURE_SIZE, SIGNATURE_SIZE),
@@ -59,24 +98,36 @@ def _compute_gray_signature_batch(grays_01: np.ndarray) -> np.ndarray:
     """Compute (K, 2, 36, 36) signatures for K grayscale (72, 72) squares in [0, 1]."""
 
     k_count, side, _ = grays_01.shape
+    if k_count == 0:
+        return np.empty((0, 2, SIGNATURE_SIZE, SIGNATURE_SIZE), dtype=np.float32)
     margin = max(2, side // 28)
-    crops = grays_01[:, margin : side - margin, margin : side - margin]
-    out = np.empty((k_count, 2, SIGNATURE_SIZE, SIGNATURE_SIZE), dtype=np.float32)
-    for idx in range(k_count):
-        gray = crops[idx]
-        blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=3.0)
-        lc = gray - blurred
-        out[idx, 0] = cv2.resize(
+    crops = np.ascontiguousarray(
+        grays_01[:, margin : side - margin, margin : side - margin],
+        dtype=np.float32,
+    )
+    n = crops.shape[0]
+    pad = (-n) % 4
+    padded = np.pad(crops, ((0, pad), (0, 0), (0, 0)), mode="edge") if pad else crops
+    blocks = np.ascontiguousarray(padded.reshape(-1, 4, crops.shape[1], crops.shape[2]).transpose(0, 2, 3, 1))
+    out_padded = np.empty((padded.shape[0], 2, SIGNATURE_SIZE, SIGNATURE_SIZE), dtype=np.float32)
+    for b_idx in range(blocks.shape[0]):
+        blk = blocks[b_idx]
+        blurred = cv2.GaussianBlur(blk, (0, 0), sigmaX=3.0)
+        lc = blk - blurred
+        lc[np.abs(lc) <= WOOD_GRAIN_DEADZONE] = 0.0
+        r0 = cv2.resize(
             np.clip(lc * 4.0 + 0.5, 0.0, 1.0),
             (SIGNATURE_SIZE, SIGNATURE_SIZE),
             interpolation=cv2.INTER_AREA,
         )
-        out[idx, 1] = cv2.resize(
+        r1 = cv2.resize(
             np.clip(np.abs(lc) * 4.0, 0.0, 1.0),
             (SIGNATURE_SIZE, SIGNATURE_SIZE),
             interpolation=cv2.INTER_AREA,
         )
-    return out
+        out_padded[b_idx * 4 : (b_idx + 1) * 4, 0] = r0.transpose(2, 0, 1)
+        out_padded[b_idx * 4 : (b_idx + 1) * 4, 1] = r1.transpose(2, 0, 1)
+    return out_padded[:k_count]
 
 
 def extract_live_empty_context(
@@ -307,23 +358,44 @@ class UniversalThemeAtlas:
                 dark_tiles[0].astype(np.float32) * 0.45 + hl_color * 0.55, 0, 255
             ).astype(np.uint8)
             base_tiles.append(hl_d)
+        check_tiles = build_check_glow_tiles(light_tiles, dark_tiles, SQUARE_SIZE)
+        all_tiles = [*base_tiles, *check_tiles]
+        n_base = len(base_tiles)
 
-        tiles_f = [t.astype(np.float32) for t in base_tiles]
-        prototypes: dict[str, np.ndarray] = {EMPTY_LABEL: empty_prototypes.copy()}
+        tiles_arr = np.stack([t.astype(np.float32) for t in all_tiles], axis=0)
+        tiles_gray = (
+            0.114 * tiles_arr[:, :, :, 0]
+            + 0.587 * tiles_arr[:, :, :, 1]
+            + 0.299 * tiles_arr[:, :, :, 2]
+        ) * (1.0 / 255.0)
+        n_all = tiles_gray.shape[0]
 
+        pack_f = pack.astype(np.float32)
+        fg_gray = (
+            0.114 * pack_f[:, :, :, 0]
+            + 0.587 * pack_f[:, :, :, 1]
+            + 0.299 * pack_f[:, :, :, 2]
+        ) * (1.0 / 255.0)
+        alpha = pack_f[:, :, :, 3] * (1.0 / 255.0)
+
+        batch_squares: list[np.ndarray] = []
+        class_counts: list[int] = []
         for c_idx, sym in enumerate(PIECE_LABELS):
-            sp = pack[c_idx]
-            fg = sp[:, :, :3].astype(np.float32)
-            alpha = sp[:, :, 3:4].astype(np.float32) * (1.0 / 255.0)
-            inv_alpha = 1.0 - alpha
-            fg_premul = fg * alpha
-            sigs = [
-                compute_square_signature(
-                    np.clip(fg_premul + tf * inv_alpha, 0.0, 255.0).astype(np.uint8)
-                )
-                for tf in tiles_f
-            ]
-            prototypes[sym] = np.stack(sigs, axis=0).astype(np.float32)
+            use_n = n_all if sym in ("K", "k") else n_base
+            tg = tiles_gray[:use_n]
+            comp_c = (
+                fg_gray[c_idx][None, :, :] * alpha[c_idx][None, :, :]
+                + tg * (1.0 - alpha[c_idx][None, :, :])
+            )
+            batch_squares.append(comp_c)
+            class_counts.append(use_n)
+
+        all_sigs = _compute_gray_signature_batch(np.concatenate(batch_squares, axis=0))
+        prototypes: dict[str, np.ndarray] = {EMPTY_LABEL: empty_prototypes.copy()}
+        offset = 0
+        for sym, cnt in zip(PIECE_LABELS, class_counts):
+            prototypes[sym] = all_sigs[offset : offset + cnt]
+            offset += cnt
         return prototypes
 
     def find_best_theme(
@@ -334,7 +406,7 @@ class UniversalThemeAtlas:
         army_colors: dict[int, tuple[str, float]],
         highlighted_pair: tuple[int, int] | None = None,
         *,
-        top_k: int = 6,
+        top_k: int = 4,
     ) -> list[tuple[str, dict[str, np.ndarray]]]:
         """Rank all bundled themes via BLAS GEMM and return top-K live-composited candidates."""
 

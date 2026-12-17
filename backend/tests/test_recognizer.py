@@ -961,3 +961,90 @@ def test_multi_theme_bank_remembers_and_restores_previous_theme_midgame(
     assert rec.confidence > 0.88
 
 
+def test_two_king_endgame_cross_army_flip_and_chebyshev_non_adjacency(
+    tmp_path: Path,
+) -> None:
+    rec = TemplateRecognizer(tmp_path / "cal.npz")
+    rec.calibrate(render_board(chess.Board()), chess.STARTING_FEN, "white")
+
+    # 1. Two-King endgame (Kd3 vs kd6) where raw FEN mislabeled both Kings as 'K' -> (2, 0) flip!
+    two_kings_board = chess.Board("8/8/3k4/8/8/3K4/8/8 w - - 0 1")
+    two_kings_img = render_board(two_kings_board, orientation="white")
+    repaired_2_0 = rec.repair_checked_king_board_fen(
+        two_kings_img,
+        "8/8/3K4/8/8/3K4/8/8",
+        int(two_kings_board.occupied),
+        int(chess.BB_D3 | chess.BB_D6),
+        0,
+    )
+    assert repaired_2_0 == "8/8/3k4/8/8/3K4/8/8"
+
+    # 2. Adjacent Kings (Chebyshev == 1: Ke4 and fake ke5 instead of real kd7, plus impossible back-rank pawn P on a8):
+    adj_true_board = chess.Board("R7/3k4/8/4p3/4K3/8/8/8 w - - 0 1")
+    adj_img = render_board(adj_true_board, orientation="white")
+    repaired_adj = rec.repair_checked_king_board_fen(
+        adj_img,
+        "P7/3p4/8/4k3/4K3/8/8/8",
+        int(adj_true_board.occupied),
+        int(adj_true_board.occupied_co[chess.WHITE]),
+        int(adj_true_board.occupied_co[chess.BLACK]),
+    )
+    rep_b = chess.Board(f"{repaired_adj} w - - 0 1")
+    wk = rep_b.king(chess.WHITE)
+    bk = rep_b.king(chess.BLACK)
+    assert wk is not None and bk is not None
+    assert TemplateRecognizer._kings_chebyshev_dist(wk, bk) >= 2
+    assert rep_b.piece_at(chess.A8) != chess.Piece(chess.PAWN, chess.WHITE)
+    assert rep_b.piece_at(chess.D7) == chess.Piece(chess.KING, chess.BLACK)
+
+
+def test_lichess_opposite_parity_olive_highlight_and_empty_castling_highlight(
+    tmp_path: Path,
+) -> None:
+    # Lichess brown board: light=(181, 217, 240), dark=(99, 136, 181) in BGR.
+    # Lichess olive-green highlight: rgba(155, 199, 0, 0.41) -> BGR=(0, 199, 155), alpha=0.41.
+    size = 576
+    step = 72
+    light_bgr = np.array([181.0, 217.0, 240.0], dtype=np.float32)
+    dark_bgr = np.array([99.0, 136.0, 181.0], dtype=np.float32)
+    olive_bgr = np.array([0.0, 199.0, 155.0], dtype=np.float32)
+    alpha = 0.41
+
+    def make_lichess_board(hl_names: tuple[str, str]) -> np.ndarray:
+        hl_vis = {_visual_index_white(n) for n in hl_names}
+        img = np.zeros((size, size, 3), dtype=np.uint8)
+        for idx in range(64):
+            r, c = divmod(idx, 8)
+            base = light_bgr if (r + c) % 2 == 0 else dark_bgr
+            col = base * (1.0 - alpha) + olive_bgr * alpha if idx in hl_vis else base
+            img[r * step : (r + 1) * step, c * step : (c + 1) * step] = np.clip(
+                np.rint(col), 0, 255
+            ).astype(np.uint8)
+        return img
+
+    rec = TemplateRecognizer(tmp_path / "cal.npz")
+
+    # 1. Opposite-parity move e2 (light) -> e3 (dark) where raw ΔR and ΔG flip sign across parities!
+    opp_img = make_lichess_board(("e2", "e3"))
+    hl_pair = rec.infer_highlighted_squares(opp_img)
+    assert hl_pair is not None
+    assert set(hl_pair) == {chess.E2, chess.E3}
+
+    # 2. Lichess 2-empty-square castling highlight {e1 (dark), h1 (light)} after White O-O:
+    castle_img = make_lichess_board(("e1", "h1"))
+    castled_board = chess.Board(
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1 b kq - 5 4"
+    )
+    assert rec.infer_highlighted_move(castle_img, castled_board.board_fen()) == (
+        "e1g1",
+        chess.WHITE,
+    )
+    assert rec.infer_highlighted_transition(
+        castle_img,
+        int(castled_board.occupied),
+        int(castled_board.occupied_co[chess.WHITE]),
+        int(castled_board.occupied_co[chess.BLACK]),
+    ) == ("e1g1", chess.WHITE)
+
+
+

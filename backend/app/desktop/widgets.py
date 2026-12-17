@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import math
 import sys
+from typing import Any
 
 import chess
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -42,6 +43,91 @@ def expand_board_fen(board_fen: str) -> list[str]:
             else:
                 result.append(token)
     return result if len(result) == 64 else [""] * 64
+
+
+def _is_opening_guided_reason(reason: Any) -> bool:
+    text = str(reason or "").lower()
+    return "khai cuộc" in text or "alien gambit" in text
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def stabilize_move_suggestions(
+    previous: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep arrow slots stable when a re-analysis only reorders the same moves.
+
+    Stockfish can swap two near-equal MultiPV ranks between searches of the
+    same position. Repainting the whole set makes the overlay visibly jump.
+    Previous slot order is reused when ``previous`` and ``incoming`` carry the
+    same non-empty multiset of ``(move, category)`` (``len >= 2``), except when
+    rank-0's ``(move, reason)`` changed to/from an opening-guided move or
+    multiple moves share ``"best"`` and rank-0 (``★``) shifted by ``>= 25 cp``.
+    """
+
+    if len(previous) < 2 or len(previous) != len(incoming):
+        return incoming
+
+    def key(item: dict[str, Any]) -> tuple[str, str]:
+        return (str(item.get("move") or ""), str(item.get("category") or ""))
+
+    previous_keys = [key(item) for item in previous]
+    incoming_keys = [key(item) for item in incoming]
+    if not all(move for move, _category in previous_keys):
+        return incoming
+    if sorted(previous_keys) != sorted(incoming_keys):
+        return incoming
+    if previous_keys == incoming_keys:
+        return incoming
+
+    prev0 = previous[0]
+    inc0 = incoming[0]
+    prev0_move = str(prev0.get("move") or "")
+    inc0_move = str(inc0.get("move") or "")
+    prev0_reason = str(prev0.get("reason") or "")
+    inc0_reason = str(inc0.get("reason") or "")
+    if (
+        _is_opening_guided_reason(prev0_reason)
+        or _is_opening_guided_reason(inc0_reason)
+    ) and (prev0_move, prev0_reason) != (inc0_move, inc0_reason):
+        return incoming
+
+    best_count = sum(1 for _move, cat in incoming_keys if cat == "best")
+    if best_count >= 2 and prev0_move != inc0_move:
+        prev_by_move = {str(item.get("move") or ""): item for item in previous}
+        inc_by_move = {str(item.get("move") or ""): item for item in incoming}
+        prev0_loss_before = _optional_float(prev0.get("loss_cp"))
+        prev0_loss_after = _optional_float(
+            inc_by_move.get(prev0_move, {}).get("loss_cp")
+        )
+        inc0_loss_before = _optional_float(
+            prev_by_move.get(inc0_move, {}).get("loss_cp")
+        )
+        inc0_loss_after = _optional_float(inc0.get("loss_cp"))
+        deltas = [
+            abs(a - b)
+            for a, b in (
+                (prev0_loss_after, inc0_loss_after),
+                (prev0_loss_after, prev0_loss_before),
+                (inc0_loss_before, inc0_loss_after),
+            )
+            if a is not None and b is not None
+        ]
+        if deltas and max(deltas) >= 25.0:
+            return incoming
+
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in incoming:
+        buckets.setdefault(key(item), []).append(item)
+    return [buckets[item_key].pop(0) for item_key in previous_keys]
 
 
 class ChessBoardWidget(QWidget):
@@ -170,11 +256,11 @@ class ChessBoardWidget(QWidget):
             )
         self.set_move_suggestions(suggestions)
 
-    def set_move_suggestions(self, suggestions: list[dict[str, object]]) -> None:
+    def set_move_suggestions(self, suggestions: list[dict[str, Any]]) -> None:
         """Cache up to four legal-looking, explicitly categorized arrows."""
 
         valid_categories = {"best", "good", "brilliant", "premove"}
-        normalized: list[dict[str, object]] = []
+        normalized: list[dict[str, Any]] = []
         used: set[str] = set()
         for raw in suggestions:
             if not isinstance(raw, dict):
@@ -194,6 +280,7 @@ class ChessBoardWidget(QWidget):
             if len(normalized) == 4:
                 break
 
+        normalized = stabilize_move_suggestions(self._move_suggestions, normalized)
         self._move_suggestions = normalized
         self._candidate_moves = [str(item["move"]) for item in normalized]
         reasons = [
@@ -320,8 +407,12 @@ class ChessBoardWidget(QWidget):
         # Paint later alternatives first so the strongest arrow remains clear
         # when two choices share part of their path.
         visible_count = min(self._display_move_count, len(self._move_suggestions))
+        visible = self._move_suggestions[:visible_count]
+        dup_ranks, promo_chars, promo_slots = self._compute_arrow_layout(
+            visible, arrow_styles
+        )
         for index in range(visible_count - 1, -1, -1):
-            suggestion = self._move_suggestions[index]
+            suggestion = visible[index]
             move = str(suggestion["move"])
             category = str(suggestion["category"])
             start = self._square_center(move[:2], x_offset, y_offset, cell)
@@ -345,11 +436,25 @@ class ChessBoardWidget(QWidget):
                 color=color,
                 width_scale=width_scale,
                 glow=category == "brilliant",
+                dup_rank=dup_ranks[index],
             )
             if marker:
                 self._draw_arrow_marker(painter, end, cell, marker, color)
             if category == "brilliant":
                 self._draw_sparkles(painter, start, end, cell)
+        for index in range(visible_count - 1, -1, -1):
+            promo_char = promo_chars[index]
+            if not promo_char:
+                continue
+            move = str(visible[index]["move"])
+            end = self._square_center(move[2:4], x_offset, y_offset, cell)
+            self._draw_promotion_badge(
+                painter,
+                end,
+                cell,
+                promo_char,
+                slot=promo_slots[index],
+            )
 
         if self._queued_premove is not None:
             start = self._square_center(self._queued_premove[0], x_offset, y_offset, cell)
@@ -402,6 +507,33 @@ class ChessBoardWidget(QWidget):
         return 7 - file_index, rank_index
 
     @staticmethod
+    def _compute_arrow_layout(
+        visible: list[dict[str, Any]],
+        valid_categories: set[str] | dict[str, Any],
+    ) -> tuple[list[int], list[str], list[int]]:
+        pair_counts: dict[str, int] = {}
+        dest_promo_counts: dict[str, int] = {}
+        dup_ranks = [0] * len(visible)
+        promo_chars = [""] * len(visible)
+        promo_slots = [0] * len(visible)
+        for idx, item in enumerate(visible):
+            move = str(item.get("move") or "")
+            category = str(item.get("category") or "good")
+            if len(move) < 4 or category not in valid_categories:
+                continue
+            pair = move[:4]
+            dup_rank = pair_counts.get(pair, 0)
+            dup_ranks[idx] = dup_rank
+            pair_counts[pair] = dup_rank + 1
+            if len(move) == 5 and move[4].lower() in {"q", "n", "r", "b"}:
+                promo_chars[idx] = move[4].lower()
+                dest = move[2:4]
+                slot = dest_promo_counts.get(dest, 0)
+                promo_slots[idx] = min(3, slot)
+                dest_promo_counts[dest] = slot + 1
+        return dup_ranks, promo_chars, promo_slots
+
+    @staticmethod
     def _draw_arrow(
         painter: QPainter,
         start: QPointF,
@@ -411,13 +543,28 @@ class ChessBoardWidget(QWidget):
         color: QColor,
         width_scale: float,
         glow: bool = False,
+        dup_rank: int = 0,
     ) -> None:
         direction = end - start
         length = math.hypot(direction.x(), direction.y())
         if length < 1:
             return
         unit = QPointF(direction.x() / length, direction.y() / length)
-        tip = end - unit * (cell * 0.13)
+        normal = QPointF(-unit.y(), unit.x())
+        if dup_rank > 0:
+            perp_shift = (
+                (1.0 if dup_rank % 2 == 1 else -1.0)
+                * ((dup_rank + 1) // 2)
+                * (0.055 * cell)
+            )
+            perp_offset = normal * perp_shift
+            tip_pullback = 0.04 * min(2, dup_rank) * cell
+        else:
+            perp_offset = QPointF(0.0, 0.0)
+            tip_pullback = 0.0
+        shifted_start = start + perp_offset
+        shifted_end = end + perp_offset
+        tip = shifted_end - unit * (cell * 0.13 + tip_pullback)
         line_end = tip - unit * (cell * 0.23)
         if glow:
             glow_color = QColor(color)
@@ -430,7 +577,7 @@ class ChessBoardWidget(QWidget):
                     Qt.PenCapStyle.RoundCap,
                 )
             )
-            painter.drawLine(start, line_end)
+            painter.drawLine(shifted_start, line_end)
         painter.setPen(
             QPen(
                 color,
@@ -439,8 +586,7 @@ class ChessBoardWidget(QWidget):
                 Qt.PenCapStyle.RoundCap,
             )
         )
-        painter.drawLine(start, line_end)
-        normal = QPointF(-unit.y(), unit.x())
+        painter.drawLine(shifted_start, line_end)
         arrow = QPolygonF(
             [
                 tip,
@@ -567,6 +713,59 @@ class ChessBoardWidget(QWidget):
                 radius * 0.07,
                 radius * 0.07,
             )
+
+    @staticmethod
+    def _draw_promotion_badge(
+        painter: QPainter,
+        end: QPointF,
+        cell: float,
+        promo_char: str,
+        slot: int = 0,
+    ) -> None:
+        promo_accents = {
+            "q": "#FFD54F",
+            "n": "#26C2A3",
+            "r": "#64B5F6",
+            "b": "#FFB74D",
+        }
+        key = str(promo_char or "").lower()
+        if key not in promo_accents:
+            return
+
+        slot_offsets = (
+            (-0.22 * cell, -0.22 * cell),
+            (-0.22 * cell, 0.22 * cell),
+            (0.22 * cell, 0.22 * cell),
+            (0.0, 0.24 * cell),
+        )
+        dx, dy = slot_offsets[max(0, min(3, int(slot)))]
+        w = max(20.0, cell * 0.38)
+        h = max(14.0, cell * 0.26)
+        border_w = max(1.6, cell * 0.032)
+        max_dx = max(0.0, 0.48 * cell - w / 2.0 - border_w / 2.0)
+        max_dy = max(0.0, 0.48 * cell - h / 2.0 - border_w / 2.0)
+        dx = max(-max_dx, min(max_dx, dx))
+        dy = max(-max_dy, min(max_dy, dy))
+        center = QPointF(end.x() + dx, end.y() + dy)
+        pill = QRectF(center.x() - w / 2.0, center.y() - h / 2.0, w, h)
+        radius = h * 0.48
+
+        fill = QColor("#141911")
+        fill.setAlpha(246)
+        accent = QColor(promo_accents[key])
+
+        painter.save()
+        painter.setPen(QPen(accent, border_w))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(pill, radius, radius)
+
+        font = QFont("Segoe UI")
+        font.setBold(True)
+        font.setPixelSize(max(9, round(cell * 0.175)))
+        painter.setFont(font)
+        painter.setPen(accent)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"={key.upper()}")
+        painter.restore()
 
     def _pos_to_square(self, pos: QPointF) -> str | None:
         side = min(self.width(), self.height())
@@ -715,8 +914,11 @@ class BoardOverlayWindow(QWidget):
             self.set_board_geometry(self._board_rect_raw)
         self.update()
 
-    def set_move_suggestions(self, suggestions: list[dict[str, object]]) -> None:
-        self._move_suggestions = list(suggestions[:4])
+    def set_move_suggestions(self, suggestions: list[dict[str, Any]]) -> None:
+        incoming = list(suggestions[:4])
+        self._move_suggestions = stabilize_move_suggestions(
+            self._move_suggestions, incoming
+        )
         self.update()
 
     def set_board_geometry(self, rect: QRect) -> None:
@@ -764,8 +966,12 @@ class BoardOverlayWindow(QWidget):
             "brilliant": (QColor(38, 194, 163, 225), 0.115),
         }
         visible_count = min(self._display_move_count, len(self._move_suggestions))
+        visible = self._move_suggestions[:visible_count]
+        dup_ranks, promo_chars, promo_slots = ChessBoardWidget._compute_arrow_layout(
+            visible, arrow_styles
+        )
         for index in range(visible_count - 1, -1, -1):
-            suggestion = self._move_suggestions[index]
+            suggestion = visible[index]
             move = str(suggestion.get("move") or "")
             if len(move) < 4:
                 continue
@@ -805,9 +1011,29 @@ class BoardOverlayWindow(QWidget):
                 color=color,
                 width_scale=width_scale,
                 glow=category == "brilliant",
+                dup_rank=dup_ranks[index],
             )
             if marker:
                 ChessBoardWidget._draw_arrow_marker(painter, end, cell, marker, color)
+        for index in range(visible_count - 1, -1, -1):
+            promo_char = promo_chars[index]
+            if not promo_char:
+                continue
+            move = str(visible[index].get("move") or "")
+            end_col, end_row = ChessBoardWidget._square_grid_position(
+                move[2:4], self._orientation
+            )
+            end = QPointF(
+                x_offset + (end_col + 0.5) * cell,
+                y_offset + (end_row + 0.5) * cell,
+            )
+            ChessBoardWidget._draw_promotion_badge(
+                painter,
+                end,
+                cell,
+                promo_char,
+                slot=promo_slots[index],
+            )
 
 
 class EvalBarWidget(QWidget):

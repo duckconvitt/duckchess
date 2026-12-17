@@ -291,7 +291,7 @@ class StockfishService:
             int(lines[0].get("depth") or 0),
             int(lines[1].get("depth") or 0),
         )
-        if depth < 12:
+        if depth < 16:
             return "best", None
 
         top_score = cls._score_for_side_to_move(board, lines[0].get("evaluation"))
@@ -361,10 +361,10 @@ class StockfishService:
                 and len(top) < 3
                 and 0 < index
                 and loss <= 25
-                and score is not None and score >= 100
+                and score is not None and score >= 150
                 and best_score is not None
                 and best_score < 600
-                and int(line.get("depth") or 0) >= 14
+                and int(line.get("depth") or 0) >= 16
                 and cls._is_sacrifice(board, move, line.get("pv") or [])
                 and cls._is_forcing_line(board, line.get("pv") or [])
             ):
@@ -409,11 +409,12 @@ class StockfishService:
             return 0
         return value * sign
 
-    @staticmethod
+    @classmethod
     def _is_sacrifice(
+        cls,
         board: chess.Board,
         move_uci: str,
-        pv: list[str] | None = None,
+        pv: list[str] | tuple[str, ...] | None = (),
     ) -> bool:
         values = {
             chess.PAWN: 1,

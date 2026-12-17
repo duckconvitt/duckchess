@@ -269,6 +269,8 @@ class DesktopMainWindow(QMainWindow):
         self._force_quit = False
         self._shutdown_complete = False
         self._hidden_to_tray = False
+        self._was_running_before_tray = False
+        self._tray_overlay_active = False
         self._tray_notified_once = False
         self._tray_icon: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
@@ -755,12 +757,18 @@ class DesktopMainWindow(QMainWindow):
     def _clear_overlay(self) -> None:
         self._latest_suggestions = []
         self._latest_premove = None
+        self._latest_evaluation = None
+        self.eval_bar.set_evaluation(None)
         if self._overlay is not None:
             self._overlay.set_move_suggestions([])
             self._overlay.set_evaluation(None)
             self._overlay.hide()
 
     def _sync_overlay(self) -> None:
+        if self._hidden_to_tray and not self._tray_overlay_active:
+            if self._overlay is not None:
+                self._overlay.hide()
+            return
         if (
             not self.overlay_checkbox.isChecked()
             or self._region is None
@@ -957,25 +965,56 @@ class DesktopMainWindow(QMainWindow):
         self.restore_from_tray()
         self._open_settings()
 
+    def _pause_tracking(self) -> None:
+        if hasattr(self._worker, "pause_capture"):
+            self._worker.pause_capture()
+        self._running = False
+        if self._tray_toggle_run_action is not None:
+            self._tray_toggle_run_action.setText("Tiếp tục theo dõi")
+
+    def _start_tracking(self) -> None:
+        if hasattr(self._worker, "start_capture"):
+            self._worker.start_capture()
+        self._running = True
+        if self._tray_toggle_run_action is not None:
+            self._tray_toggle_run_action.setText("Tạm dừng theo dõi")
+
     def _toggle_tracking_from_tray(self) -> None:
         if self._running:
-            self._worker.pause_capture()
+            self._tray_overlay_active = False
+            self._was_running_before_tray = False
+            self._pause_tracking()
+            self._clear_overlay()
         elif self._region is not None and self._calibrated:
-            self._worker.start_capture()
+            if self._hidden_to_tray:
+                self._tray_overlay_active = True
+            self._start_tracking()
+            self._sync_overlay()
         else:
+            if self._hidden_to_tray:
+                self._tray_overlay_active = True
             self._sync_game()
 
     def _close_to_tray_toggled(self, checked: bool) -> None:
         self._settings.setValue("window/close_to_tray", bool(checked))
 
     def restore_from_tray(self) -> None:
+        was_running = self._was_running_before_tray
+        self._was_running_before_tray = False
         self._hidden_to_tray = False
+        self._tray_overlay_active = False
         if self.isMinimized():
             self.showNormal()
         else:
             self.show()
         self.raise_()
         self.activateWindow()
+        if was_running and not self._running and self._region is not None:
+            self._start_tracking()
+        self._sync_overlay()
+
+    def _restore_from_tray(self) -> None:
+        self.restore_from_tray()
 
     def _tab_changed(self, index: int) -> None:
         if index == 1:
@@ -983,12 +1022,13 @@ class DesktopMainWindow(QMainWindow):
         self._sync_overlay()
 
     def _sync_game(self) -> None:
+        self._clear_overlay()
         self._best_move = None
         self.board.set_best_move(None)
-        self._clear_overlay()
         if self._settings_dialog is not None and self._settings_dialog.isVisible():
             self._settings_dialog.hide()
         if self._hidden_to_tray:
+            self._tray_overlay_active = True
             self._minimized_for_sync = False
             self._restore_visible_after_sync = False
             self._worker.sync_game(exclude_region=None)
@@ -1200,18 +1240,27 @@ class DesktopMainWindow(QMainWindow):
         self._status_changed(f"Đang hiển thị {count} phương án trên bàn cờ")
 
     def _state_changed(self, position: dict[str, Any]) -> None:
+        previous_fen = str(self._position.get("fen") or "")
+        current_fen = str(position.get("fen") or "")
         self._position = position
-        current_fen = position.get("fen")
         if current_fen:
-            self._settings.setValue("game/fen", str(current_fen))
-        self._best_move = None
-        self._latest_suggestions = []
-        self._latest_premove = None
+            self._settings.setValue("game/fen", current_fen)
+        same_fen = bool(current_fen and current_fen == previous_fen)
         self.board.set_position(
             str(position["board_fen"]),
             last_move=position.get("last_move"),
             best_move=None,
         )
+        if same_fen:
+            if self._latest_suggestions:
+                self.board.set_move_suggestions(self._latest_suggestions)
+            elif self._latest_premove is not None:
+                move, reason = self._latest_premove
+                self.board.set_premove(move, reason)
+        else:
+            self._best_move = None
+            self._latest_suggestions = []
+            self._latest_premove = None
         self._sync_overlay()
         side = "Trắng" if position.get("turn") == "white" else "Đen"
         self.turn_label.setText(f"{side} đến lượt · Nước {position.get('fullmove_number', 1)}")
@@ -1246,6 +1295,8 @@ class DesktopMainWindow(QMainWindow):
         else:
             self._best_move = None
             self._latest_suggestions = []
+            if self._latest_premove is None:
+                self.board.set_move_suggestions([])
         self._sync_overlay()
 
     def _premove_ready(self, fen: str, move: str, reason: str) -> None:
@@ -1480,11 +1531,22 @@ class DesktopMainWindow(QMainWindow):
 
     def _hide_to_tray(self) -> None:
         self._settings.setValue("windowGeometry", self.saveGeometry())
+        self._sync_dispatch_timer.stop()
+        self._sync_restore_timer.stop()
+        self._minimized_for_sync = False
+        self._restore_visible_after_sync = False
         if self._settings_dialog is not None and self._settings_dialog.isVisible():
             self._settings_dialog.hide()
         if self._update_dialog is not None and self._update_dialog.isVisible():
             self._update_dialog.close()
+        self._was_running_before_tray = bool(self._running)
+        self._tray_overlay_active = False
         self._hidden_to_tray = True
+        if self._running:
+            self._pause_tracking()
+        self._clear_overlay()
+        if self._overlay is not None:
+            self._overlay.hide()
         self.hide()
         if (
             not self._tray_notified_once

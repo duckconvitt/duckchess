@@ -1699,3 +1699,169 @@ def test_sync_game_recognizes_midgame_on_uncalibrated_switched_themes_from_built
         worker.close()
         app.processEvents()
 
+
+def test_resolve_sync_turn_prioritizes_check_then_highlight_then_player_ambiguous() -> None:
+    from app.desktop.worker import resolve_sync_turn
+
+    # 1. White King in check on d1 from Rd8 -> White MUST be to move even in black view.
+    turn_w, mv_w, amb_w, both_w = resolve_sync_turn(
+        "2kr4/ppp2ppp/8/8/8/8/PP3RPP/3K4",
+        highlighted_move=None,
+        orientation="black",
+    )
+    assert turn_w == chess.WHITE
+    assert mv_w is None
+    assert amb_w is False
+    assert both_w is False
+
+    # 2. Black King in check on d8 from Rd1 -> Black MUST be to move even in white view.
+    turn_b, _mv_b, amb_b, both_b = resolve_sync_turn(
+        "3k4/pp3rpp/8/8/8/8/PPP2PPP/2KR4",
+        highlighted_move=None,
+        orientation="white",
+    )
+    assert turn_b == chess.BLACK
+    assert amb_b is False
+    assert both_b is False
+
+    # 3. Both Kings simultaneously in check (upside-down board) -> signals both_in_check.
+    _t, _m, _a, both_chk = resolve_sync_turn(
+        "3k3R/8/8/8/8/8/8/3K3r",
+        highlighted_move=None,
+        orientation="white",
+    )
+    assert both_chk is True
+
+    # 4. No check, no highlight, black orientation -> defaults to BLACK with turn_ambiguous=True.
+    turn_def, mv_def, amb_def, both_def = resolve_sync_turn(
+        "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1",
+        highlighted_move=None,
+        orientation="black",
+    )
+    assert turn_def == chess.BLACK
+    assert mv_def is None
+    assert amb_def is True
+    assert both_def is False
+
+
+def test_sync_game_black_at_bottom_midgame_and_endgame_without_highlights_advances_opposite_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from tests.test_universal_themes import _render_from_atlas
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    calibration_path = tmp_path / "fresh_black_midgame.npz"
+
+    # Black-at-bottom midgame without highlights where White actually moves next!
+    mid_before = chess.Board(
+        "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P1B2/2NBPN2/PPP2PPP/R2Q1RK1 w - - 0 8"
+    )
+    mid_after_white_move = mid_before.copy()
+    mid_after_white_move.push_uci("d4c5")
+
+    board_mid_1 = _render_from_atlas(
+        mid_before,
+        "chesscom:neo",
+        (210, 238, 238),
+        (86, 150, 118),
+        orientation="black",
+        highlighted=None,
+    )
+    board_mid_2 = _render_from_atlas(
+        mid_after_white_move,
+        "chesscom:neo",
+        (210, 238, 238),
+        (86, 150, 118),
+        orientation="black",
+        highlighted=("d4", "c5"),
+    )
+
+    endgame_black = chess.Board("6k1/5pp1/8/8/8/8/4R2K/8 b - - 0 42")
+    board_end = _render_from_atlas(
+        endgame_black,
+        "lichess:cburnett",
+        (181, 217, 240),
+        (99, 136, 181),
+        orientation="black",
+        highlighted=None,
+    )
+
+    def make_scene(board_bgr: np.ndarray) -> np.ndarray:
+        sc = np.full((800, 1280, 3), (30, 32, 36), dtype=np.uint8)
+        sc[112:688, 220:796] = board_bgr
+        return sc
+
+    live_scene = {"img": make_scene(board_mid_1)}
+    monkeypatch.setattr(worker_module, "StockfishService", FakeEngine)
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab_monitors",
+        staticmethod(
+            lambda _capturer: [
+                ({"left": 0, "top": 0, "width": 1280, "height": 800}, live_scene["img"].copy())
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab",
+        staticmethod(
+            lambda _capturer, reg: live_scene["img"][
+                reg.top : reg.top + reg.height, reg.left : reg.left + reg.width
+            ].copy()
+        ),
+    )
+
+    config = settings.model_copy(
+        update={
+            "calibration_path": calibration_path,
+            "stable_frames": 2,
+            "stable_threshold": 1.8,
+        }
+    )
+    worker = DesktopAnalyzerWorker(config)
+    states: list[dict] = []
+    orientations: list[str] = []
+    recognized: list[dict] = []
+    worker.signals.state_changed.connect(states.append)
+    worker.signals.orientation_changed.connect(orientations.append)
+    worker.signals.recognition_ready.connect(recognized.append)
+
+    try:
+        # 1. Uncalibrated midgame sync with Black at bottom and NO highlight.
+        worker.sync_game()
+        wait_until(
+            lambda: any(item.get("board_fen") == mid_before.board_fen() for item in states),
+            timeout=5.0,
+        )
+        assert orientations and orientations[-1] == "black"
+        assert states[-1]["board_fen"] == mid_before.board_fen()
+        assert states[-1]["turn"] == "black"  # Defaulted to player's side with turn_ambiguous=True
+
+        # 2. White (opposite side!) actually plays d4xc5 next -> must advance 1 ply immediately!
+        live_scene["img"] = make_scene(board_mid_2)
+        wait_until(
+            lambda: any(
+                item.get("board_fen") == mid_after_white_move.board_fen() for item in states
+            ),
+            timeout=5.0,
+        )
+        assert states[-1]["board_fen"] == mid_after_white_move.board_fen()
+        assert states[-1]["turn"] == "black"
+        assert states[-1]["last_move"] == "d4c5"
+
+        # 3. Mid-session sync onto a 5-piece Black-at-bottom endgame without highlights.
+        live_scene["img"] = make_scene(board_end)
+        worker.sync_game()
+        wait_until(
+            lambda: any(item.get("board_fen") == endgame_black.board_fen() for item in states),
+            timeout=5.0,
+        )
+        assert states[-1]["board_fen"] == endgame_black.board_fen()
+    finally:
+        worker.close()
+        app.processEvents()
+
+

@@ -638,3 +638,123 @@ def test_openings_and_move_sound_classification() -> None:
     b_mate_after = b_mate.copy()
     b_mate_after.push(m_mate)
     assert classify_move_sound(b_mate, m_mate, b_mate_after) == "game_end"
+
+
+def test_snapshot_play_worker_drops_stale_burst_generations_and_tab_caches_deeper_hints(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import threading
+
+    app = QApplication.instance() or QApplication([])
+    started_first = threading.Event()
+    release_first = threading.Event()
+    analyzed_calls: list[int] = []
+
+    class BurstEngine:
+        def __init__(self, _config) -> None:
+            pass
+
+        def analyze_sync(self, fen: str, **kwargs) -> dict:
+            call_idx = len(analyzed_calls)
+            analyzed_calls.append(int(kwargs["movetime_ms"]))
+            if call_idx == 0:
+                started_first.set()
+                release_first.wait(timeout=2.0)
+            return {
+                "fen": fen,
+                "depth": 18,
+                "best_move": "e2e4",
+                "suggestions": [
+                    {"move": "e2e4", "category": "best"},
+                    {"move": "d2d4", "category": "good"},
+                ],
+            }
+
+        def stop_active_analysis(self) -> None:
+            pass
+
+        def close_sync(self) -> None:
+            release_first.set()
+
+    monkeypatch.setattr(play_tab_module, "StockfishService", BurstEngine)
+    config = settings.model_copy(update={"calibration_path": tmp_path / "calibration.npz"})
+    worker = SnapshotPlayWorker(config)
+    emitted_hints: list[dict] = []
+    worker.signals.hint_ready.connect(emitted_hints.append)
+    try:
+        worker.request_hint(chess.STARTING_FEN, movetime_ms=101, multipv=4)
+        assert started_first.wait(timeout=2.0)
+        # Queue a burst of 5 follow-up hint requests while search #0 is still running.
+        for ms in (102, 103, 104, 105, 800):
+            worker.request_hint(chess.STARTING_FEN, movetime_ms=ms, multipv=4)
+        release_first.set()
+        wait_until(lambda: len(emitted_hints) >= 1)
+        time.sleep(0.05)
+        app.processEvents()
+        # Only the newest generation (movetime_ms=800) is allowed to emit.
+        assert len(emitted_hints) == 1
+        assert analyzed_calls[-1] == 800
+    finally:
+        worker.close()
+        app.processEvents()
+
+    hint_calls: list[dict] = []
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+
+        def request_hint(self, fen: str, **kwargs) -> None:
+            hint_calls.append({"fen": fen, **kwargs})
+
+        def request_ai_move(self, *_args, **_kwargs) -> None:
+            pass
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+    tab = play_tab_module.SnapshotPlayTab(config)
+    try:
+        tab.mode_combo.setCurrentIndex(tab.mode_combo.findData("ai_both"))
+        app.processEvents()
+        assert hint_calls[-1]["movetime_ms"] == 800
+
+        fen = tab.session.board.fen()
+        tab._hint_ready(
+            {
+                "fen": fen,
+                "depth": 18,
+                "suggestions": [
+                    {"move": "e2e4", "category": "best"},
+                    {"move": "d2d4", "category": "good"},
+                ],
+            }
+        )
+        assert tab.board._candidate_moves == ["e2e4", "d2d4"]
+
+        # Shallower re-analysis for the same FEN is ignored.
+        tab._hint_ready(
+            {
+                "fen": fen,
+                "depth": 12,
+                "suggestions": [
+                    {"move": "c2c4", "category": "best"},
+                    {"move": "g1f3", "category": "good"},
+                ],
+            }
+        )
+        assert tab.board._candidate_moves == ["e2e4", "d2d4"]
+
+        # Refreshing the board without changing FEN preserves cached hint arrows.
+        tab._refresh_board()
+        assert tab.board._candidate_moves == ["e2e4", "d2d4"]
+    finally:
+        tab.close_worker()
+        tab.close()
+        tab.deleteLater()
+        app.processEvents()

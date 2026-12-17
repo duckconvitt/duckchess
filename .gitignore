@@ -15,9 +15,14 @@ backend/data/calibration/*.json
 backend/data/logs/
 *.log
 
-# Frontend
+# Frontend & Mobile build artifacts
 frontend/node_modules/
 frontend/dist/
+mobile/node_modules/
+mobile/dist/
+mobile/android/.gradle/
+mobile/android/local.properties
+mobile/android/**/build/
 
 # Build, packaging, and local backups
 build/

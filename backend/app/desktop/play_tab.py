@@ -27,7 +27,12 @@ from PySide6.QtWidgets import (
 
 from app.config import Settings
 from app.desktop.sounds import classify_move_sound, play_sound
-from app.desktop.widgets import ChessBoardWidget, EvalBarWidget, RegionSelector
+from app.desktop.widgets import (
+    ChessBoardWidget,
+    EvalBarWidget,
+    RegionSelector,
+    stabilize_move_suggestions,
+)
 from app.desktop.worker import ScreenRegion, _mask_region
 from app.engine import EngineUnavailableError, StockfishService
 from app.vision import CalibrationError, RecognitionError, TemplateRecognizer
@@ -475,72 +480,116 @@ def _recognize_board_image(
         }
 
     recognizer._orientation = preferred_orientation
-    recognizer.select_best_theme(board_frame, force_check=True)
+    recognizer.select_best_theme(board_frame, force_check=True, update_orientation=True)
 
     if not recognizer.calibrated:
         raise RecognitionError(
             "Chưa có mẫu quân cờ cho giao diện này. Hãy mở bàn cờ ở đầu ván (0–3 nước đầu) rồi chụp hoặc đồng bộ lần đầu."
         )
 
-    with recognizer.frame_cache(board_frame):
-        recognition = recognizer.recognize(board_frame)
-        colors = recognizer.recognize_piece_colors(board_frame)
+    def _read_for_current_orientation() -> tuple[Any, Any, Any, str]:
+        with recognizer.frame_cache(board_frame):
+            rec = recognizer.recognize(board_frame)
+            col = recognizer.recognize_piece_colors(board_frame)
+            occ = recognizer.recognize_occupancy(board_frame)
+            repaired_fen = recognizer.repair_checked_king_board_fen(
+                board_frame,
+                rec.board_fen,
+                occ.occupied,
+                col.white,
+                col.black,
+            )
+        return rec, col, occ, repaired_fen
 
-    if recognizer.should_flip_orientation(colors, recognition.board_fen):
+    inferred_mid = recognizer.infer_midgame_orientation(board_frame)
+    if inferred_mid in ("white", "black") and inferred_mid != recognizer.orientation:
+        recognizer._orientation = inferred_mid
+
+    recognition, colors, occupancy, candidate_board_fen = _read_for_current_orientation()
+
+    if recognizer.should_flip_orientation(colors, candidate_board_fen):
         flipped: Literal["white", "black"] = (
             "black" if recognizer.orientation == "white" else "white"
         )
         recognizer._orientation = flipped
-        with recognizer.frame_cache(board_frame):
-            recognition = recognizer.recognize(board_frame)
-            colors = recognizer.recognize_piece_colors(board_frame)
+        recognition, colors, occupancy, candidate_board_fen = _read_for_current_orientation()
 
     if recognition.confidence < 0.50:
         raise RecognitionError(
             f"Độ tin cậy nhận diện quá thấp ({recognition.confidence * 100:.1f}%). Hãy chụp rõ bàn cờ hơn."
         )
 
-    with recognizer.frame_cache(board_frame):
-        occupancy = recognizer.recognize_occupancy(board_frame)
-        highlighted_move = (
-            recognizer.infer_highlighted_transition(
-                board_frame,
-                occupancy.occupied,
-                colors.white,
-                colors.black,
-            )
-            if colors.confidence >= 0.65
-            else None
-        )
-        if highlighted_move is None:
-            highlighted_move = recognizer.infer_highlighted_move(
-                board_frame,
-                recognition.board_fen,
-            )
-
-    last_move_uci: str | None = None
-    if highlighted_move is not None:
-        last_move_uci, moved_color = highlighted_move
-        turn_candidates: tuple[chess.Color, ...] = (not moved_color, moved_color)
-    else:
-        turn_candidates = (chess.WHITE, chess.BLACK)
-
-    castling = _infer_castling_rights(recognition.board_fen)
-    valid_board: chess.Board | None = None
-    for candidate_turn in turn_candidates:
-        turn_token = "w" if candidate_turn == chess.WHITE else "b"
-        for rights in (castling, "-"):
-            try:
-                probe = chess.Board(
-                    f"{recognition.board_fen} {turn_token} {rights} - 0 1"
+    def _resolve_valid_board(b_fen: str, occ_bb: int, col_rec: Any) -> tuple[chess.Board | None, str | None]:
+        with recognizer.frame_cache(board_frame):
+            hl_move = (
+                recognizer.infer_highlighted_transition(
+                    board_frame,
+                    occ_bb,
+                    col_rec.white,
+                    col_rec.black,
                 )
-                if probe.is_valid():
-                    valid_board = probe
-                    break
-            except ValueError:
-                continue
-        if valid_board is not None:
-            break
+                if col_rec.confidence >= 0.65
+                else None
+            )
+            if hl_move is None:
+                hl_move = recognizer.infer_highlighted_move(
+                    board_frame,
+                    b_fen,
+                )
+
+        last_uci: str | None = None
+        default_first = chess.BLACK if recognizer.orientation == "black" else chess.WHITE
+        try:
+            probe_pos = chess.Board(f"{b_fen} w - - 0 1")
+            w_king = probe_pos.king(chess.WHITE)
+            b_king = probe_pos.king(chess.BLACK)
+            w_in_check = w_king is not None and probe_pos.is_attacked_by(chess.BLACK, w_king)
+            b_in_check = b_king is not None and probe_pos.is_attacked_by(chess.WHITE, b_king)
+        except ValueError:
+            w_in_check = False
+            b_in_check = False
+
+        if w_in_check and not b_in_check:
+            if hl_move is not None:
+                last_uci = hl_move[0]
+            turns: tuple[chess.Color, ...] = (chess.WHITE, chess.BLACK)
+        elif b_in_check and not w_in_check:
+            if hl_move is not None:
+                last_uci = hl_move[0]
+            turns = (chess.BLACK, chess.WHITE)
+        elif hl_move is not None:
+            last_uci, moved_color = hl_move
+            turns = (not moved_color, moved_color)
+        else:
+            turns = (default_first, not default_first)
+
+        c_rights = _infer_castling_rights(b_fen)
+        for cand_turn in turns:
+            t_tok = "w" if cand_turn == chess.WHITE else "b"
+            for r_tok in (c_rights, "-"):
+                try:
+                    pr = chess.Board(f"{b_fen} {t_tok} {r_tok} - 0 1")
+                    if pr.is_valid():
+                        return pr, last_uci
+                except ValueError:
+                    continue
+        return None, last_uci
+
+    valid_board, last_move_uci = _resolve_valid_board(
+        candidate_board_fen, occupancy.occupied, colors
+    )
+    if valid_board is None:
+        alt_ori: Literal["white", "black"] = (
+            "black" if recognizer.orientation == "white" else "white"
+        )
+        recognizer._orientation = alt_ori
+        alt_rec, alt_col, alt_occ, alt_fen = _read_for_current_orientation()
+        if alt_rec.confidence >= 0.50:
+            valid_board, last_move_uci = _resolve_valid_board(
+                alt_fen, alt_occ.occupied, alt_col
+            )
+            if valid_board is not None:
+                recognition = alt_rec
 
     if valid_board is None:
         raise RecognitionError(
@@ -568,6 +617,8 @@ class SnapshotPlayWorker:
         self._engine = StockfishService(config)
         self._cancel_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
+        self._request_lock = threading.Lock()
+        self._request_seq = 0
         self._thread = threading.Thread(
             target=self._run,
             name="chessai-snapshot-play-worker",
@@ -623,6 +674,17 @@ class SnapshotPlayWorker:
             )
         )
 
+    def _next_request_generation(self) -> int:
+        with self._request_lock:
+            self._request_seq += 1
+            return self._request_seq
+
+    def _request_is_current(self, generation: object) -> bool:
+        if generation is None:
+            return True
+        with self._request_lock:
+            return int(generation) == self._request_seq
+
     def request_ai_move(
         self,
         fen: str,
@@ -630,11 +692,17 @@ class SnapshotPlayWorker:
         elo: int | None = None,
         movetime_ms: int = 350,
     ) -> None:
+        generation = self._next_request_generation()
         self.cancel_engine()
         self._commands.put(
             _SnapshotCommand(
                 "engine_move",
-                {"fen": fen, "elo": elo, "movetime_ms": movetime_ms},
+                {
+                    "fen": fen,
+                    "elo": elo,
+                    "movetime_ms": movetime_ms,
+                    "generation": generation,
+                },
             )
         )
 
@@ -645,11 +713,17 @@ class SnapshotPlayWorker:
         movetime_ms: int = 500,
         multipv: int = 3,
     ) -> None:
+        generation = self._next_request_generation()
         self.cancel_engine()
         self._commands.put(
             _SnapshotCommand(
                 "hint",
-                {"fen": fen, "movetime_ms": movetime_ms, "multipv": multipv},
+                {
+                    "fen": fen,
+                    "movetime_ms": movetime_ms,
+                    "multipv": multipv,
+                    "generation": generation,
+                },
             )
         )
 
@@ -748,6 +822,9 @@ class SnapshotPlayWorker:
                         self.signals.error.emit(str(exc))
 
                 elif command.kind in {"engine_move", "hint"}:
+                    generation = command.payload.get("generation")
+                    if not self._request_is_current(generation):
+                        continue
                     fen: str = command.payload["fen"]
                     cancel_event = threading.Event()
                     with self._cancel_lock:
@@ -762,7 +839,11 @@ class SnapshotPlayWorker:
                                 elo=command.payload.get("elo"),
                             )
                             best_move = result.get("best_move")
-                            if best_move and not cancel_event.is_set():
+                            if (
+                                best_move
+                                and not cancel_event.is_set()
+                                and self._request_is_current(generation)
+                            ):
                                 evaluation = result.get("evaluation")
                                 if isinstance(evaluation, dict):
                                     self.signals.eval_ready.emit(fen, evaluation)
@@ -775,7 +856,10 @@ class SnapshotPlayWorker:
                                 cancel_event=cancel_event,
                                 elo=None,
                             )
-                            if not cancel_event.is_set():
+                            if (
+                                not cancel_event.is_set()
+                                and self._request_is_current(generation)
+                            ):
                                 self.signals.hint_ready.emit(result)
                     except CancelledError:
                         continue
@@ -811,6 +895,9 @@ class SnapshotPlayTab(QWidget):
         self.session = SnapshotGameSession()
         self._ai_thinking = False
         self._has_snapshot = False
+        self._hint_fen: str | None = None
+        self._hint_depth = 0
+        self._hint_suggestions: list[dict[str, Any]] = []
         self._autoplay_timer = QTimer(self)
         self._autoplay_timer.setSingleShot(True)
         self._autoplay_timer.setInterval(1000)
@@ -1230,7 +1317,7 @@ class SnapshotPlayTab(QWidget):
             return
         self._worker.request_hint(
             self.session.board.fen(),
-            movetime_ms=350,
+            movetime_ms=800,
             multipv=4,
         )
 
@@ -1294,7 +1381,12 @@ class SnapshotPlayTab(QWidget):
     def _hint_ready(self, analysis: dict[str, Any]) -> None:
         if self._is_engine_auto_active():
             return
-        if analysis.get("fen") != self.session.board.fen():
+        fen = str(analysis.get("fen") or "")
+        if fen != self.session.board.fen():
+            return
+        depth = int(analysis.get("depth") or 0)
+        same_hint_fen = fen == self._hint_fen
+        if depth and same_hint_fen and depth < self._hint_depth:
             return
         evaluation = analysis.get("evaluation")
         if evaluation is None:
@@ -1331,6 +1423,16 @@ class SnapshotPlayTab(QWidget):
                 used_moves.add(normalized)
             if len(legal_suggestions) >= 4:
                 break
+        legal_suggestions = stabilize_move_suggestions(
+            self._hint_suggestions if same_hint_fen else [],
+            legal_suggestions,
+        )
+        self._hint_fen = fen
+        if depth:
+            self._hint_depth = depth
+        elif not same_hint_fen:
+            self._hint_depth = 0
+        self._hint_suggestions = legal_suggestions
         self.board.set_move_suggestions(legal_suggestions)
 
     def _ai_play_toggled(self, checked: bool) -> None:
@@ -1345,6 +1447,9 @@ class SnapshotPlayTab(QWidget):
             self.session.clear_premove()
         if checked:
             self.ai_play_button.setText("⏸")
+            self._hint_fen = None
+            self._hint_depth = 0
+            self._hint_suggestions = []
             self.board.set_best_move(None)
             self._refresh_board()
             if self.session.is_ai_turn() and not self.session.can_step_next():
@@ -1486,11 +1591,22 @@ class SnapshotPlayTab(QWidget):
         self._maybe_trigger_engine_or_hint()
 
     def _refresh_board(self) -> None:
+        current_fen = self.session.board.fen()
+        if self._hint_fen is not None and self._hint_fen != current_fen:
+            self._hint_fen = None
+            self._hint_depth = 0
+            self._hint_suggestions = []
         self.board.set_position(
             self.session.board.board_fen(),
             last_move=self.session.last_move_uci,
             best_move=None,
         )
+        if (
+            not self._is_engine_auto_active()
+            and self._hint_fen == current_fen
+            and self._hint_suggestions
+        ):
+            self.board.set_move_suggestions(self._hint_suggestions)
         self.eval_bar.set_orientation(self.session.orientation)
         self.board.set_check_square(self.session.checked_king_square())
         if self.session.queued_premove is not None:

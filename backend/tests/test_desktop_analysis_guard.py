@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import chess
+from PySide6.QtCore import QRect
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 from app.desktop.main import validated_analysis_moves, validated_analysis_suggestions
-from app.desktop.widgets import ChessBoardWidget
+from app.desktop.widgets import (
+    BoardOverlayWindow,
+    ChessBoardWidget,
+    stabilize_move_suggestions,
+)
 
 def test_analysis_for_previous_position_is_never_drawn_on_current_board() -> None:
     previous = chess.Board()
@@ -74,6 +81,174 @@ def test_widget_accepts_four_suggestions_and_enables_brilliant_sparkles() -> Non
     assert widget._candidate_moves == ["e2e4", "d2d4", "c2c4", "g1f3"]
     assert widget._sparkle_timer.isActive()
     assert "Xanh dương !!" in widget.toolTip()
+
+
+def test_widget_keeps_arrow_slots_when_same_suggestions_reorder() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = ChessBoardWidget()
+    widget.set_move_suggestions(
+        [
+            {"move": "e2e4", "category": "best"},
+            {"move": "d2d4", "category": "good"},
+            {"move": "c2c4", "category": "good"},
+        ]
+    )
+    widget.set_move_suggestions(
+        [
+            {"move": "c2c4", "category": "good"},
+            {"move": "d2d4", "category": "good"},
+            {"move": "e2e4", "category": "best"},
+        ]
+    )
+    app.processEvents()
+
+    assert widget._candidate_moves == ["e2e4", "d2d4", "c2c4"]
+
+
+def test_widget_repaints_when_category_assignment_changes() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = ChessBoardWidget()
+    widget.set_move_suggestions(
+        [
+            {"move": "d2d4", "category": "best"},
+            {"move": "e2e4", "category": "good"},
+        ]
+    )
+    widget.set_move_suggestions(
+        [
+            {"move": "e2e4", "category": "best"},
+            {"move": "d2d4", "category": "good"},
+        ]
+    )
+    app.processEvents()
+
+    assert widget._candidate_moves == ["e2e4", "d2d4"]
+    assert [item["category"] for item in widget._move_suggestions] == ["best", "good"]
+
+
+def test_stabilize_move_suggestions_smart_guards_opening_and_best_cp_swing() -> None:
+    prev_two_best = [
+        {"move": "e2e4", "category": "best", "loss_cp": 0},
+        {"move": "d2d4", "category": "best", "loss_cp": 8},
+    ]
+    # Small <25cp noise between two "best" moves preserves slot order.
+    noisy = stabilize_move_suggestions(
+        prev_two_best,
+        [
+            {"move": "d2d4", "category": "best", "loss_cp": 0},
+            {"move": "e2e4", "category": "best", "loss_cp": 12},
+        ],
+    )
+    assert [item["move"] for item in noisy] == ["e2e4", "d2d4"]
+
+    # Significant >=25cp swing updates rank-0 (★) to incoming.
+    decisive = stabilize_move_suggestions(
+        prev_two_best,
+        [
+            {"move": "d2d4", "category": "best", "loss_cp": 0},
+            {"move": "e2e4", "category": "best", "loss_cp": 28},
+        ],
+    )
+    assert [item["move"] for item in decisive] == ["d2d4", "e2e4"]
+
+    # Switching rank-0 to/from an opening-guided move ("khai cuộc" / "Alien Gambit") updates immediately.
+    opening_guided = stabilize_move_suggestions(
+        prev_two_best,
+        [
+            {
+                "move": "d2d4",
+                "category": "best",
+                "loss_cp": 5,
+                "reason": "Trong sách khai cuộc",
+            },
+            {"move": "e2e4", "category": "best", "loss_cp": 0},
+        ],
+    )
+    assert [item["move"] for item in opening_guided] == ["d2d4", "e2e4"]
+
+    alien_guided = stabilize_move_suggestions(
+        opening_guided,
+        [
+            {
+                "move": "e2e4",
+                "category": "best",
+                "reason": "Alien Gambit trap",
+            },
+            {"move": "d2d4", "category": "best"},
+        ],
+    )
+    assert [item["move"] for item in alien_guided] == ["e2e4", "d2d4"]
+
+
+def test_promotion_badges_render_on_board_widget_and_overlay_without_clipping() -> None:
+    app = QApplication.instance() or QApplication([])
+
+    def render_widget(suggestions: list[dict[str, object]]) -> QImage:
+        board = ChessBoardWidget()
+        board.resize(400, 400)
+        board.set_position("4k3/P7/8/8/8/8/8/4K3")
+        board.set_move_suggestions(suggestions)
+        img = QImage(400, 400, QImage.Format.Format_ARGB32)
+        img.fill(0)
+        board.render(img)
+        app.processEvents()
+        return img
+
+    plain_board_img = render_widget([{"move": "a7a8", "category": "best"}])
+    queen_board_img = render_widget([{"move": "a7a8q", "category": "best"}])
+    dual_board_img = render_widget(
+        [
+            {"move": "a7a8q", "category": "best"},
+            {"move": "a7a8n", "category": "good"},
+        ]
+    )
+    assert plain_board_img != queen_board_img
+    assert queen_board_img != dual_board_img
+
+    def render_overlay(suggestions: list[dict[str, object]]) -> QImage:
+        overlay = BoardOverlayWindow()
+        overlay.set_show_eval_bar(False)
+        overlay.set_board_geometry(QRect(100, 100, 400, 400))
+        overlay.set_move_suggestions(suggestions)
+        img = QImage(overlay.size(), QImage.Format.Format_ARGB32)
+        img.fill(0)
+        overlay.render(img)
+        app.processEvents()
+        overlay.close()
+        overlay.deleteLater()
+        return img
+
+    plain_overlay_img = render_overlay([{"move": "a7a8", "category": "best"}])
+    dual_overlay_img = render_overlay(
+        [
+            {"move": "a7a8q", "category": "best"},
+            {"move": "a7a8n", "category": "good"},
+        ]
+    )
+    assert plain_overlay_img != dual_overlay_img
+
+    # Verify gold (=Q, slot 0 top-left) and emerald-teal (=N, slot 1 bottom-left) pixels inside a8 (0..50, 0..50).
+    found_gold = False
+    found_teal = False
+    for y in range(2, 49):
+        for x in range(2, 26):
+            c = dual_overlay_img.pixelColor(x, y)
+            if c.alpha() > 180 and c.red() >= 220 and c.green() >= 185 and c.blue() <= 115:
+                found_gold = True
+            if c.alpha() > 180 and c.red() <= 95 and c.green() >= 165 and c.blue() >= 130:
+                found_teal = True
+    assert found_gold is True
+    assert found_teal is True
+
+    # Corner square a8 badges must stay strictly inside BoardOverlayWindow edges (no perimeter clipping).
+    w = dual_overlay_img.width()
+    h = dual_overlay_img.height()
+    for x in range(w):
+        assert dual_overlay_img.pixelColor(x, 0).alpha() == 0
+        assert dual_overlay_img.pixelColor(x, h - 1).alpha() == 0
+    for y in range(h):
+        assert dual_overlay_img.pixelColor(0, y).alpha() == 0
+        assert dual_overlay_img.pixelColor(w - 1, y).alpha() == 0
 
 def test_premove_paints_red_squares_and_arrow_until_the_position_changes() -> None:
     app = QApplication.instance() or QApplication([])
@@ -629,6 +804,142 @@ def test_close_hides_to_system_tray_keeps_worker_alive_and_quit_exits_cleanly(
         assert stub_worker.closed is True
         assert window._tray_icon is None
         assert quit_calls == [True]
+    finally:
+        window.shutdown_for_quit()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_close_to_tray_hides_overlay_pauses_capture_blocks_late_signals_and_resumes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.desktop.main as desktop_main
+    import app.desktop.play_tab as play_tab_module
+    from app.desktop.worker import DesktopWorkerSignals
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(
+        desktop_main,
+        "QSettings",
+        lambda *_args: QSettings(str(tmp_path / "tray_overlay.ini"), QSettings.Format.IniFormat),
+    )
+
+    class StubWorker:
+        def __init__(self, _config) -> None:
+            self.signals = DesktopWorkerSignals()
+            self.closed = False
+            self.pause_calls = 0
+            self.start_calls = 0
+            self.sync_calls: list[object] = []
+
+        def set_analysis_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_analysis_elo(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_demo_recording_mode(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_region(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reset_game(self, *_args, **_kwargs) -> None:
+            pass
+
+        def sync_game(self, exclude_region=None) -> None:
+            self.sync_calls.append(exclude_region)
+
+        def pause_capture(self) -> None:
+            self.pause_calls += 1
+
+        def start_capture(self) -> None:
+            self.start_calls += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+            self.closed = False
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(desktop_main, "DesktopAnalyzerWorker", StubWorker)
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+    monkeypatch.setattr(QSystemTrayIcon, "show", lambda self: None)
+    monkeypatch.setattr(QSystemTrayIcon, "showMessage", lambda self, *a, **kw: None)
+
+    window = desktop_main.DesktopMainWindow(
+        auto_check_updates=False,
+        enable_tray=True,
+    )
+    try:
+        window.show()
+        app.processEvents()
+        stub_worker: StubWorker = window._worker  # type: ignore[assignment]
+
+        # Simulate active live tracking with visible overlay arrows + eval bar.
+        window._calibrated = True
+        window._region_detected(120, 140, 480, 480)
+        window._running_changed(True)
+        window._analysis_ready(
+            {
+                "fen": window._position["fen"],
+                "evaluation": {"type": "cp", "value": 120},
+                "suggestions": [
+                    {"move": "e2e4", "category": "best"},
+                    {"move": "d2d4", "category": "good"},
+                ],
+            }
+        )
+        app.processEvents()
+        assert window._overlay is not None
+        assert window._overlay.isVisible() is True
+
+        # Same-FEN reconciliation frame preserves arrows without wiping them.
+        window._state_changed(dict(window._position))
+        assert [s["move"] for s in window._latest_suggestions] == ["e2e4", "d2d4"]
+        assert window._overlay.isVisible() is True
+
+        # Clicking X (close()) hides to tray, vanishes overlay immediately, pauses capture, keeps worker open.
+        window.close()
+        app.processEvents()
+        assert window._hidden_to_tray is True
+        assert window.isHidden() is True
+        assert not window._overlay.isVisible()
+        assert stub_worker.pause_calls == 1
+        assert window._running is False
+        assert stub_worker.closed is False
+        assert window._latest_evaluation is None
+
+        # A late queued _analysis_ready signal from worker MUST NOT re-show BoardOverlayWindow while hidden.
+        window._analysis_ready(
+            {
+                "fen": window._position["fen"],
+                "evaluation": {"type": "cp", "value": 95},
+                "suggestions": [{"move": "e2e4", "category": "best"}],
+            }
+        )
+        app.processEvents()
+        assert not window._overlay.isVisible()
+
+        # Restoring from tray resumes capture and restores overlay sync.
+        window._restore_from_tray()
+        app.processEvents()
+        assert window._hidden_to_tray is False
+        assert window.isHidden() is False
+        assert stub_worker.start_calls == 1
+        assert window._running is True
+        assert window._overlay.isVisible() is True
     finally:
         window.shutdown_for_quit()
         window.deleteLater()

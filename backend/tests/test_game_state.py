@@ -318,3 +318,95 @@ def test_highlighted_realtime_reconciliation_stays_within_capture_budget() -> No
     assert one_elapsed < 0.05
     assert two_elapsed < 0.05
 
+
+def test_turn_ambiguous_after_sync_recovers_opposite_turn_one_ply() -> None:
+    mid_fen = "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 b - - 0 7"
+    board = chess.Board(mid_fen)
+
+    # Resync defaulted to WHITE with turn_ambiguous=True, while BLACK actually moves next!
+    game = GameState()
+    snap = game.resync_piece_placement(board.board_fen(), turn=chess.WHITE)
+    assert chess.Board(snap.fen).castling_xfen() == "-"
+    game.set_turn_ambiguous(True)
+    assert game.turn_ambiguous_after_sync is True
+
+    board.push_uci("c8g4")
+    res = game.reconcile_piece_placement(board.board_fen())
+    assert res.status == "advanced"
+    assert res.move_uci == "c8g4"
+    assert res.snapshot.turn == "white"
+    assert game.turn_ambiguous_after_sync is False
+
+
+def test_highlighted_opposite_turn_one_ply_unsticks_inverted_turn() -> None:
+    # State mistakenly thinks it is BLACK's turn (not ambiguous), then WHITE plays Nf3 with highlight.
+    wrong_turn_fen = "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2"
+    true_board = chess.Board(wrong_turn_fen.replace(" b ", " w ", 1))
+    true_board.push_uci("g1f3")
+
+    game_p = GameState(wrong_turn_fen)
+    res_p = game_p.reconcile_piece_placement(
+        true_board.board_fen(),
+        highlighted_squares=(chess.G1, chess.F3),
+    )
+    assert res_p.status == "advanced"
+    assert res_p.move_uci == "g1f3"
+    assert res_p.snapshot.turn == "black"
+
+    game_o = GameState(wrong_turn_fen)
+    res_o = game_o.reconcile_occupancy(
+        int(true_board.occupied),
+        highlighted_squares=(chess.G1, chess.F3),
+        max_plies=2,
+    )
+    assert res_o.status == "advanced"
+    assert res_o.move_uci == "g1f3"
+    assert res_o.snapshot.turn == "black"
+
+
+def test_correct_turn_from_highlight_enforces_ray_clear_and_supports_lichess_castling() -> None:
+    # 1. Blocked rook ray (a1->a4 blocked by pawn on a2) must be rejected.
+    blocked = chess.Board("4k3/8/8/8/R7/8/P7/4K3 b - - 0 1")
+    game_blocked = GameState(blocked.fen())
+    with pytest.raises(GameStateError):
+        game_blocked.correct_turn_from_highlight(
+            blocked.board_fen(),
+            chess.BLACK,
+            "a1a4",
+        )
+
+    # 2. Lichess 2-empty-square castling highlight {e1, h1} repairs wrong WHITE turn -> BLACK!
+    after_castle_wrong_turn = "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1 w kq - 5 5"
+    game_castle = GameState(after_castle_wrong_turn)
+    repaired = game_castle.correct_turn_from_highlight(
+        chess.Board(after_castle_wrong_turn).board_fen(),
+        highlighted_squares=(chess.E1, chess.H1),
+    )
+    assert repaired.turn == "black"
+    assert repaired.last_move == "e1g1"
+
+
+def test_inferred_home_castling_succeeds_after_resync_clears_castling_rights() -> None:
+    pre_castle = chess.Board(
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
+    )
+    game = GameState()
+    # Midgame resync clears castling rights to "-" per contract:
+    synced = game.resync_piece_placement(pre_castle.board_fen(), turn=chess.WHITE)
+    assert chess.Board(synced.fen).castling_xfen() == "-"
+
+    # Player castles O-O on screen (with Lichess {e1, h1} highlight):
+    after_castle = pre_castle.copy()
+    after_castle.push_uci("e1g1")
+    res = game.reconcile_piece_placement(
+        after_castle.board_fen(),
+        highlighted_squares=(chess.E1, chess.H1),
+    )
+    assert res.status == "advanced"
+    assert res.move_uci == "e1g1"
+    assert res.move_san == "O-O"
+    assert res.snapshot.turn == "black"
+    # Unrelated Black castling rights stay "-" (not permanently re-granted):
+    assert chess.Board(res.snapshot.fen).castling_xfen() == "-"
+
+
