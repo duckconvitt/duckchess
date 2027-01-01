@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import CancelledError, TimeoutError as FuturesTimeoutError
+import ctypes
+from ctypes import wintypes
 import logging
+from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
-import uuid
-from concurrent.futures import CancelledError
-from pathlib import Path
 from typing import Any
+import uuid
 
 import chess
 import chess.engine
@@ -18,6 +20,150 @@ from app.config import Settings
 
 
 logger = logging.getLogger(__name__)
+
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JobObjectExtendedLimitInformation = 9
+PROCESS_TERMINATE = 0x0001
+PROCESS_SET_QUOTA = 0x0100
+
+
+class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+if sys.platform == "win32":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+class _Win32KillOnCloseJob:
+    """Win32 Job Object ensuring child Stockfish processes die if parent exits/crashes."""
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        self._lock = threading.Lock()
+        if sys.platform != "win32":
+            return
+        handle = _kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            logger.debug(
+                "CreateJobObjectW failed (winerr=%s)", ctypes.get_last_error()
+            )
+            return
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = _kernel32.SetInformationJobObject(
+            wintypes.HANDLE(handle),
+            JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            wintypes.DWORD(ctypes.sizeof(info)),
+        )
+        if not ok:
+            logger.debug(
+                "SetInformationJobObject failed (winerr=%s)", ctypes.get_last_error()
+            )
+            _kernel32.CloseHandle(wintypes.HANDLE(handle))
+            return
+        self._handle = int(handle)
+
+    @property
+    def is_open(self) -> bool:
+        return self._handle is not None and self._handle != 0
+
+    def assign_pid(self, pid: int) -> bool:
+        if sys.platform != "win32" or pid <= 0:
+            return False
+        with self._lock:
+            if not self._handle:
+                return False
+            proc_handle = _kernel32.OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE,
+                False,
+                wintypes.DWORD(pid),
+            )
+            if not proc_handle:
+                logger.debug(
+                    "OpenProcess(%s) for job assignment failed (winerr=%s)",
+                    pid,
+                    ctypes.get_last_error(),
+                )
+                return False
+            try:
+                ok = bool(
+                    _kernel32.AssignProcessToJobObject(
+                        wintypes.HANDLE(self._handle),
+                        wintypes.HANDLE(proc_handle),
+                    )
+                )
+                if not ok:
+                    logger.debug(
+                        "AssignProcessToJobObject(pid=%s) skipped (winerr=%s)",
+                        pid,
+                        ctypes.get_last_error(),
+                    )
+                return ok
+            finally:
+                _kernel32.CloseHandle(wintypes.HANDLE(proc_handle))
+
+    def close(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            handle = self._handle
+            self._handle = None
+            if handle:
+                _kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 
 class EngineUnavailableError(RuntimeError):
@@ -36,6 +182,7 @@ class StockfishService:
         self._active_analysis: chess.engine.SimpleAnalysisResult | None = None
         self._analysis_lock = asyncio.Lock()
         self._configured_elo: int | None = None
+        self._job: _Win32KillOnCloseJob | None = None
 
     @property
     def path(self) -> Path | None:
@@ -57,11 +204,70 @@ class StockfishService:
             )
         await asyncio.to_thread(self.start_sync)
 
-    def start_sync(self) -> None:
+    @staticmethod
+    def _extract_engine_pid(engine: Any) -> int | None:
+        transport = getattr(engine, "transport", None)
+        if transport is None:
+            protocol = getattr(engine, "protocol", None)
+            transport = getattr(protocol, "transport", None)
+        if transport is None:
+            return None
+        get_pid = getattr(transport, "get_pid", None)
+        if not callable(get_pid):
+            return None
+        try:
+            raw_pid = get_pid()
+            pid = int(raw_pid) if raw_pid is not None else 0
+            return pid if pid > 0 else None
+        except (TypeError, ValueError, OSError):
+            return None
+
+    def _attach_engine_to_job(self, engine: Any) -> None:
+        if sys.platform != "win32":
+            return
+        pid = self._extract_engine_pid(engine)
+        if pid is None:
+            return
+        if self._job is None or not self._job.is_open:
+            self._job = _Win32KillOnCloseJob()
+        self._job.assign_pid(pid)
+
+    @staticmethod
+    def _force_close_engine(engine: Any) -> None:
+        close_fn = getattr(engine, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.debug("Engine close() raised during cleanup", exc_info=True)
+        transport = getattr(engine, "transport", None)
+        if transport is None:
+            protocol = getattr(engine, "protocol", None)
+            transport = getattr(protocol, "transport", None)
+        if transport is not None:
+            kill_fn = getattr(transport, "kill", None)
+            close_tr = getattr(transport, "close", None)
+            try:
+                returncode = getattr(transport, "get_returncode", lambda: None)()
+                if returncode is None and callable(kill_fn):
+                    kill_fn()
+            except Exception:
+                pass
+            if callable(close_tr):
+                try:
+                    close_tr()
+                except Exception:
+                    pass
+
+    def _ensure_engine(self) -> chess.engine.SimpleEngine:
         with self._engine_lock:
             if self._engine is not None:
-                return
-            assert self._path is not None
+                return self._engine
+            if self._path is None:
+                raise EngineUnavailableError(
+                    "Không tìm thấy Stockfish. Chạy scripts/install-stockfish.ps1 hoặc đặt "
+                    "CHESSAI_STOCKFISH_PATH."
+                )
             logger.info("Starting Stockfish from %s", self._path)
             try:
                 popen_kwargs: dict[str, Any] = {"timeout": 10}
@@ -70,16 +276,25 @@ class StockfishService:
                 engine = chess.engine.SimpleEngine.popen_uci(
                     str(self._path), **popen_kwargs
                 )
-                engine.configure(
-                    {
-                        "Threads": self._config.stockfish_threads,
-                        "Hash": self._config.stockfish_hash_mb,
-                    }
-                )
+                self._attach_engine_to_job(engine)
+                try:
+                    engine.configure(
+                        {
+                            "Threads": self._config.stockfish_threads,
+                            "Hash": self._config.stockfish_hash_mb,
+                        }
+                    )
+                except BaseException:
+                    self._force_close_engine(engine)
+                    raise
                 self._configured_elo = None
                 self._engine = engine
+                return engine
             except (OSError, chess.engine.EngineError) as exc:
                 raise EngineUnavailableError(f"Không thể khởi động Stockfish: {exc}") from exc
+
+    def start_sync(self) -> None:
+        self._ensure_engine()
 
     async def analyze(
         self,
@@ -159,8 +374,11 @@ class StockfishService:
                     cancel_event=cancel_event,
                 )
             except (chess.engine.EngineError, chess.engine.EngineTerminatedError) as exc:
+                dead_engine = self._engine
                 self._engine = None
                 self._configured_elo = None
+                if dead_engine is not None:
+                    self._force_close_engine(dead_engine)
                 raise EngineUnavailableError(f"Stockfish dừng khi đang phân tích: {exc}") from exc
 
         if isinstance(infos, dict):
@@ -523,20 +741,45 @@ class StockfishService:
         return forcing_moves >= 2
 
     async def close(self) -> None:
-        await asyncio.to_thread(self.close_sync)
+        try:
+            await asyncio.to_thread(self.close_sync)
+        except RuntimeError:
+            self.close_sync()
 
     def close_sync(self) -> None:
         self.stop_active_analysis()
         with self._engine_lock:
-            if self._engine is None:
+            engine = self._engine
+            job = self._job
+            self._engine = None
+            self._configured_elo = None
+            self._job = None
+            if engine is None and job is None:
                 return
             try:
-                self._engine.quit()
-            except (OSError, chess.engine.EngineError):
-                logger.exception("Stockfish did not exit cleanly")
+                if engine is not None:
+                    try:
+                        engine.quit()
+                    except (
+                        OSError,
+                        TimeoutError,
+                        FuturesTimeoutError,
+                        chess.engine.EngineError,
+                    ):
+                        logger.exception("Stockfish did not exit cleanly")
             finally:
-                self._engine = None
-                self._configured_elo = None
+                if engine is not None:
+                    self._force_close_engine(engine)
+                if job is not None:
+                    job.close()
+
+    def __del__(self) -> None:
+        job = getattr(self, "_job", None)
+        if job is not None:
+            try:
+                job.close()
+            except Exception:
+                pass
 
     def status(self) -> dict[str, object]:
         return {

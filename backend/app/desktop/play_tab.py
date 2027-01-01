@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 import queue
+import sys
 import threading
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
@@ -26,6 +28,11 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import Settings
+from app.desktop.fair_play import (
+    FairPlayGuard,
+    NoOpFairPlayGuard,
+    create_default_fair_play_guard,
+)
 from app.desktop.sounds import classify_move_sound, play_sound
 from app.desktop.widgets import (
     ChessBoardWidget,
@@ -53,6 +60,34 @@ PLAY_MODE_ELO: dict[str, int | None] = {
     "ai_max": None,
     "ai_both": None,
 }
+
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+
+if sys.platform == "win32":
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+else:
+    _user32 = None
+
+
+def _get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Return full Win32 Virtual Screen (left, top, width, height) across all monitors."""
+
+    if sys.platform == "win32" and _user32 is not None:
+        try:
+            vx = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+            vy = int(_user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+            vw = int(_user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+            vh = int(_user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+            if vw > 0 and vh > 0:
+                return (vx, vy, vw, vh)
+        except Exception:
+            pass
+    return (0, 0, 1920, 1080)
 
 
 def _infer_castling_rights(board_fen: str) -> str:
@@ -406,6 +441,7 @@ class SnapshotWorkerSignals(QObject):
     hint_ready = Signal(dict)
     status_changed = Signal(str)
     error = Signal(str)
+    fair_play_blocked = Signal(str)
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,9 +645,19 @@ def _recognize_board_image(
 class SnapshotPlayWorker:
     """Handles one-shot board recognition and Stockfish play/hints on a background thread."""
 
-    def __init__(self, config: Settings) -> None:
+    def __init__(
+        self,
+        config: Settings,
+        *,
+        fair_play_guard: FairPlayGuard | NoOpFairPlayGuard | None = None,
+    ) -> None:
         self.config = config
         self.signals = SnapshotWorkerSignals()
+        self._fair_play_guard = (
+            fair_play_guard
+            if fair_play_guard is not None
+            else create_default_fair_play_guard()
+        )
         self._commands: queue.Queue[_SnapshotCommand] = queue.Queue()
         self._shutdown = threading.Event()
         self._engine = StockfishService(config)
@@ -738,6 +784,10 @@ class SnapshotPlayWorker:
         self.cancel_engine()
         self._commands.put(_SnapshotCommand("shutdown", {}))
         self._thread.join(timeout=timeout)
+        if hasattr(self._fair_play_guard, "close"):
+            self._fair_play_guard.close()
+        elif hasattr(self._fair_play_guard, "shutdown"):
+            self._fair_play_guard.shutdown()
 
     @staticmethod
     def _grab(capturer: mss.mss, region: ScreenRegion) -> np.ndarray:
@@ -781,20 +831,41 @@ class SnapshotPlayWorker:
                     preferred: Literal["white", "black"] = command.payload["preferred_orientation"]
                     try:
                         with mss.mss() as capturer:
-                            best: tuple[float, np.ndarray] | None = None
+                            best: tuple[float, ScreenRegion, np.ndarray] | None = None
                             for monitor, full_bgr in self._grab_monitors(capturer):
                                 masked = _mask_region(full_bgr, monitor, exclude_region)
                                 detected = recognizer.locate_board(masked)
                                 if detected is None:
                                     continue
+                                cand_region = ScreenRegion(
+                                    monitor["left"] + detected.left,
+                                    monitor["top"] + detected.top,
+                                    detected.size,
+                                    detected.size,
+                                )
                                 if best is None or detected.confidence > best[0]:
-                                    best = (detected.confidence, detected.crop(full_bgr))
+                                    best = (
+                                        detected.confidence,
+                                        cand_region,
+                                        detected.crop(full_bgr),
+                                    )
                         if best is None:
                             self.signals.error.emit(
                                 "Không tìm thấy bàn cờ 8×8 trên màn hình. Thử dùng ✂ Kéo chọn hoặc Ctrl+V dán ảnh."
                             )
                             continue
-                        payload = _recognize_board_image(recognizer, best[1], preferred)
+                        verdict = self._fair_play_guard.check_region(
+                            best[1].left,
+                            best[1].top,
+                            best[1].width,
+                            best[1].height,
+                            force=True,
+                        )
+                        if verdict.blocked:
+                            self.signals.fair_play_blocked.emit(verdict.reason)
+                            self.signals.error.emit(verdict.reason)
+                            continue
+                        payload = _recognize_board_image(recognizer, best[2], preferred)
                         self.signals.snapshot_ready.emit(payload)
                     except (OSError, CalibrationError, RecognitionError) as exc:
                         self.signals.error.emit(str(exc))
@@ -802,6 +873,17 @@ class SnapshotPlayWorker:
                 elif command.kind == "capture_region":
                     region: ScreenRegion = command.payload["region"]
                     preferred = command.payload["preferred_orientation"]
+                    verdict = self._fair_play_guard.check_region(
+                        region.left,
+                        region.top,
+                        region.width,
+                        region.height,
+                        force=True,
+                    )
+                    if verdict.blocked:
+                        self.signals.fair_play_blocked.emit(verdict.reason)
+                        self.signals.error.emit(verdict.reason)
+                        continue
                     self.signals.status_changed.emit("Đang đọc bàn cờ từ vùng đã chọn…")
                     try:
                         with mss.mss() as capturer:
@@ -814,6 +896,18 @@ class SnapshotPlayWorker:
                 elif command.kind == "recognize_image":
                     image = command.payload["image"]
                     preferred = command.payload["preferred_orientation"]
+                    vx, vy, vw, vh = _get_virtual_screen_bounds()
+                    verdict = self._fair_play_guard.check_region(
+                        vx,
+                        vy,
+                        vw,
+                        vh,
+                        force=True,
+                    )
+                    if verdict.blocked:
+                        self.signals.fair_play_blocked.emit(verdict.reason)
+                        self.signals.error.emit(verdict.reason)
+                        continue
                     self.signals.status_changed.emit("Đang nhận diện bàn cờ từ ảnh…")
                     try:
                         payload = _recognize_board_image(recognizer, image, preferred)
@@ -1056,6 +1150,8 @@ class SnapshotPlayTab(QWidget):
         signals.eval_ready.connect(self._eval_ready)
         signals.hint_ready.connect(self._hint_ready)
         signals.status_changed.connect(self._set_status)
+        if hasattr(signals, "fair_play_blocked"):
+            signals.fair_play_blocked.connect(self._on_fair_play_blocked)
         signals.error.connect(self._show_error)
 
     def on_tab_activated(self) -> None:
@@ -1094,12 +1190,21 @@ class SnapshotPlayTab(QWidget):
         )
 
     def _upload_image(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Chọn ảnh bàn cờ",
-            "",
-            "Ảnh (*.png *.jpg *.jpeg *.bmp *.webp);;Tất cả (*.*)",
-        )
+        try:
+            file_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Chọn ảnh bàn cờ",
+                "",
+                "Ảnh (*.png *.jpg *.jpeg *.bmp *.webp);;Tất cả (*.*)",
+                options=QFileDialog.Option.DontUseNativeDialog,
+            )
+        except TypeError:
+            file_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Chọn ảnh bàn cờ",
+                "",
+                "Ảnh (*.png *.jpg *.jpeg *.bmp *.webp)",
+            )
         if not file_path:
             return
         try:
@@ -1658,6 +1763,17 @@ class SnapshotPlayTab(QWidget):
         self.status_label.setText(message)
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
+
+    def _on_fair_play_blocked(self, _reason: str) -> None:
+        self._autoplay_timer.stop()
+        self._worker.cancel_engine()
+        self._ai_thinking = False
+        self._hint_fen = None
+        self._hint_depth = 0
+        self._hint_suggestions = []
+        self.session.clear_premove()
+        self.board.set_move_suggestions([])
+        self.eval_bar.set_evaluation(None)
 
     def _show_error(self, message: str) -> None:
         self._autoplay_timer.stop()

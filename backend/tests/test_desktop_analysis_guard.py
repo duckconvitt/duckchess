@@ -432,18 +432,37 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
         ):
             assert not hasattr(window, legacy_attr)
 
-        # demo_record_checkbox is present, unchecked by default.
+        # demo_record_checkbox is present, unchecked by default; without Live VIP, no free 0x11 stealth is granted.
         assert window.demo_record_checkbox.isChecked() is False
+        assert window._overlay is not None
+        assert window._overlay._exclude_from_capture is False
+        assert window._worker.demo_calls[-1] is True
 
-        # Enabling demo mode makes the overlay visible to screen recorders.
+        # Toggling demo_record_checkbox without active Live VIP keeps 0x11 disabled (WDA_NONE) and PrintWindow active.
         window.demo_record_checkbox.setChecked(True)
         assert window._worker.demo_calls[-1] is True
         assert window._overlay._exclude_from_capture is False
 
-        # Disabling hides arrows from recorders again.
         window.demo_record_checkbox.setChecked(False)
-        assert window._worker.demo_calls[-1] is False
+        assert window._worker.demo_calls[-1] is True
+        assert window._overlay._exclude_from_capture is False
+
+        # When Live mode is active (force_for_test=True), 0x11 is unconditionally enforced even if demo_record_checkbox is checked.
+        assert window._stealth_controller.set_live_mode(True, force_for_test=True) is True
         assert window._overlay._exclude_from_capture is True
+        assert window._worker.demo_calls[-1] is False
+
+        window.demo_record_checkbox.setChecked(True)
+        assert window._overlay._exclude_from_capture is True
+        assert window._worker.demo_calls[-1] is False
+
+        window.demo_record_checkbox.setChecked(False)
+        assert window._overlay._exclude_from_capture is True
+        assert window._worker.demo_calls[-1] is False
+
+        window._stealth_controller.set_live_mode(False)
+        assert window._overlay._exclude_from_capture is False
+        assert window._worker.demo_calls[-1] is True
 
         # Region detection + analysis suggestions drive the real-board overlay.
         window._region_detected(120, 140, 480, 480)
@@ -940,6 +959,337 @@ def test_close_to_tray_hides_overlay_pauses_capture_blocks_late_signals_and_resu
         assert stub_worker.start_calls == 1
         assert window._running is True
         assert window._overlay.isVisible() is True
+    finally:
+        window.shutdown_for_quit()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_vip_gates_mid_session_expiry_tray_silence_and_shutdown(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.desktop.main as desktop_main
+    import app.desktop.play_tab as play_tab_module
+    import app.desktop.stealth_live as stealth_mod
+    from app.desktop.worker import DesktopWorkerSignals
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(
+        desktop_main,
+        "QSettings",
+        lambda *_args: QSettings(str(tmp_path / "vip_sec.ini"), QSettings.Format.IniFormat),
+    )
+
+    class StubWorker:
+        def __init__(self, _config) -> None:
+            self.signals = DesktopWorkerSignals()
+
+        def set_analysis_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_analysis_elo(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_demo_recording_mode(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_region(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reset_game(self, *_args, **_kwargs) -> None:
+            pass
+
+        def pause_capture(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(desktop_main, "DesktopAnalyzerWorker", StubWorker)
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+    monkeypatch.setattr(QSystemTrayIcon, "show", lambda self: None)
+    monkeypatch.setattr(QSystemTrayIcon, "isVisible", lambda self: True)
+
+    balloon_calls: list[str] = []
+    monkeypatch.setattr(
+        QSystemTrayIcon,
+        "showMessage",
+        lambda self, title, *_a, **_kw: balloon_calls.append(str(title)),
+    )
+
+    overlay_default = BoardOverlayWindow()
+    assert overlay_default._exclude_from_capture is False
+    overlay_default.deleteLater()
+
+    window = desktop_main.DesktopMainWindow(
+        auto_check_updates=False,
+        enable_tray=True,
+    )
+    try:
+        active_tiers: set[str] = set()
+        vip_shutdown_calls: list[bool] = []
+        monkeypatch.setattr(
+            window._vip_manager,
+            "is_tier_active",
+            lambda tier: tier in active_tiers,
+        )
+        setattr(window._vip_manager, "shutdown", lambda: vip_shutdown_calls.append(True))
+
+        paywall_calls: list[str] = []
+        monkeypatch.setattr(
+            window,
+            "_open_vip_paywall",
+            lambda tier, **_kw: paywall_calls.append(tier),
+        )
+
+        # Direct set_live_mode(True) without VIP refuses activation.
+        assert window._stealth_controller.set_live_mode(True) is False
+        assert window._stealth_controller.is_live_active is False
+
+        # Direct _start_clean_video_recording() and _prompt_and_enable_stealth_live() gate on VIP.
+        window._start_clean_video_recording()
+        window._prompt_and_enable_stealth_live()
+        assert paywall_calls == ["video", "live"]
+
+        # Simulate hotkey conflict (both Alt+Q and Ctrl+Shift+H fail) when enabling Live with VIP.
+        active_tiers.update({"video", "live"})
+        window._settings.setValue("live/skip_guide", True)
+        if stealth_mod._user32 is not None:
+            monkeypatch.setattr(stealth_mod._user32, "RegisterHotKey", lambda *_a: 0)
+        window._prompt_and_enable_stealth_live()
+        assert window._stealth_controller.is_live_active is True
+        assert window._stealth_controller.hotkey_registered is False
+        assert "Cảnh báo: Phím tắt Alt+Q và Ctrl+Shift+H" in window.status_label.text()
+
+        # Hiding to tray while Live is active must NOT emit an explorer.exe tray balloon.
+        window._hide_to_tray()
+        assert balloon_calls == []
+
+        # Mid-session VIP expiry revokes Live Mode and stops active Video Recording.
+        stop_timeouts: list[float | None] = []
+
+        class DummyRecorder:
+            def __init__(self) -> None:
+                self.is_recording = True
+                self.elapsed_seconds = 5
+
+            def stop(self, timeout: float | None = None):
+                stop_timeouts.append(timeout)
+                self.is_recording = False
+                return Path("clean.mp4")
+
+        window._video_recorder = DummyRecorder()  # type: ignore[assignment]
+        active_tiers.clear()
+        window._enforce_active_vip_leases()
+        assert window._stealth_controller.is_live_active is False
+        assert window._video_recorder.is_recording is False
+        assert window._overlay is not None
+        assert window._overlay._exclude_from_capture is False
+        assert "Gói VIP Livestream tàng hình đã hết hạn" in window.status_label.text()
+
+        # Shutdown waits with timeout=15.0 if recording and calls _vip_manager.shutdown().
+        window._video_recorder.is_recording = True
+        window.shutdown_for_quit()
+        assert not window._vip_expiry_timer.isActive()
+        assert 15.0 in stop_timeouts
+        assert vip_shutdown_calls == [True]
+    finally:
+        window.shutdown_for_quit()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_snapshot_play_worker_blocks_recognize_image_during_pvp(monkeypatch) -> None:
+    import numpy as np
+    from app.config import settings
+    from app.desktop.fair_play import FairPlayVerdict
+    import app.desktop.play_tab as play_tab_module
+    from app.desktop.play_tab import SnapshotPlayWorker, _get_virtual_screen_bounds
+
+    class BlockingGuard:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int, int, int, bool]] = []
+            self.closed = False
+
+        def check_region(
+            self, left: int, top: int, width: int, height: int, *, force: bool = False
+        ) -> FairPlayVerdict:
+            self.calls.append((left, top, width, height, force))
+            return FairPlayVerdict(blocked=True, reason="FAIR-PLAY BLOCKED PVP")
+
+        def close(self) -> None:
+            self.closed = True
+
+    expected_virtual_bounds = _get_virtual_screen_bounds()
+    assert expected_virtual_bounds[2] > 0 and expected_virtual_bounds[3] > 0
+
+    guard = BlockingGuard()
+    worker = SnapshotPlayWorker(settings, fair_play_guard=guard)  # type: ignore[arg-type]
+    errors: list[str] = []
+    fp_blocked: list[str] = []
+    snapshots: list[dict] = []
+    worker.signals.error.connect(errors.append)
+    worker.signals.fair_play_blocked.connect(fp_blocked.append)
+    worker.signals.snapshot_ready.connect(snapshots.append)
+    try:
+        dummy_img = np.zeros((240, 240, 3), dtype=np.uint8)
+        worker.recognize_image(dummy_img, preferred_orientation="white")
+        import time
+
+        deadline = time.monotonic() + 2.0
+        while not errors and time.monotonic() < deadline:
+            time.sleep(0.02)
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        assert guard.calls == [(*expected_virtual_bounds, True)]
+        assert errors == ["FAIR-PLAY BLOCKED PVP"]
+        assert fp_blocked == ["FAIR-PLAY BLOCKED PVP"]
+        assert snapshots == []
+
+        # Verify negative-origin multi-monitor 4K virtual screen bounds via GetSystemMetrics.
+        fake_metrics = {
+            76: -1920,
+            77: -240,
+            78: 5760,
+            79: 2160,
+        }
+
+        class FakeUser32:
+            @staticmethod
+            def GetSystemMetrics(index: int) -> int:
+                return fake_metrics[index]
+
+        monkeypatch.setattr(play_tab_module, "sys", type("S", (), {"platform": "win32"})())
+        monkeypatch.setattr(play_tab_module, "_user32", FakeUser32())
+        errors.clear()
+        worker.recognize_image(dummy_img, preferred_orientation="white")
+        deadline = time.monotonic() + 2.0
+        while not errors and time.monotonic() < deadline:
+            time.sleep(0.02)
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        assert guard.calls[-1] == (-1920, -240, 5760, 2160, True)
+    finally:
+        worker.close()
+        assert guard.closed is True
+
+
+def test_live_and_recording_shield_never_downgraded_by_demo_checkbox_and_settings_no_shadow(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.desktop.main as desktop_main
+    import app.desktop.play_tab as play_tab_module
+    from app.desktop.worker import DesktopWorkerSignals
+    from PySide6.QtCore import QSettings, Qt
+
+    app = QApplication.instance() or QApplication([])
+    ini_path = tmp_path / "stealth_round2.ini"
+    seed = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    seed.setValue("display/demo_recording_mode", True)
+    seed.sync()
+
+    monkeypatch.setattr(
+        desktop_main,
+        "QSettings",
+        lambda *_args: QSettings(str(ini_path), QSettings.Format.IniFormat),
+    )
+
+    class StubWorker:
+        def __init__(self, _config) -> None:
+            self.signals = DesktopWorkerSignals()
+            self.demo_calls: list[bool] = []
+
+        def set_analysis_time(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_analysis_elo(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_demo_recording_mode(self, enabled: bool) -> None:
+            self.demo_calls.append(bool(enabled))
+
+        def set_region(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reset_game(self, *_args, **_kwargs) -> None:
+            pass
+
+        def pause_capture(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class StubPlayWorker:
+        def __init__(self, _config) -> None:
+            self.signals = play_tab_module.SnapshotWorkerSignals()
+
+        def cancel_engine(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(desktop_main, "DesktopAnalyzerWorker", StubWorker)
+    monkeypatch.setattr(play_tab_module, "SnapshotPlayWorker", StubPlayWorker)
+
+    window = desktop_main.DesktopMainWindow(auto_check_updates=False)
+    try:
+        # [LOW-03]: _settings_dialog pre-applies NoDropShadowWindowHint at creation.
+        assert window._settings_dialog is not None
+        assert bool(
+            window._settings_dialog.windowFlags()
+            & Qt.WindowType.NoDropShadowWindowHint
+        )
+
+        # Persisted demo_record_checkbox == True loaded BEFORE Live Mode is enabled.
+        assert window.demo_record_checkbox.isChecked() is True
+        assert window._overlay is not None
+        assert window._overlay._exclude_from_capture is False
+
+        # [HIGH-02]: Enabling Live Mode while demo_record_checkbox is already True MUST enforce 0x11 (True).
+        assert window._stealth_controller.set_live_mode(True, force_for_test=True) is True
+        assert window._overlay._exclude_from_capture is True
+        assert window._stealth_controller._compute_widget_exclusion(window._overlay) is True
+
+        # Toggling demo_record_checkbox False -> True DURING active Live Mode MUST keep 0x11 (True).
+        window.demo_record_checkbox.setChecked(False)
+        assert window._overlay._exclude_from_capture is True
+        window.demo_record_checkbox.setChecked(True)
+        assert window._overlay._exclude_from_capture is True
+        window._stealth_controller.set_legacy_demo_expose_overlay(True)
+        assert window._overlay._exclude_from_capture is True
+
+        # Disabling Live Mode drops 0x11 back to WDA_NONE (False).
+        window._stealth_controller.set_live_mode(False)
+        assert window._overlay._exclude_from_capture is False
+
+        # Clean Video Recording shield also keeps 0x11 (True) regardless of demo_record_checkbox.
+        window._stealth_controller.set_recording_shield(True)
+        window._sync_capture_and_overlay_shield()
+        assert window._overlay._exclude_from_capture is True
+        window.demo_record_checkbox.setChecked(True)
+        assert window._overlay._exclude_from_capture is True
+
+        window._stealth_controller.set_recording_shield(False)
+        window._sync_capture_and_overlay_shield()
+        assert window._overlay._exclude_from_capture is False
     finally:
         window.shutdown_for_quit()
         window.deleteLater()

@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-import ctypes
 import math
 import sys
 from typing import Any
 
 import chess
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPaintEvent, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.desktop.pieces import get_piece_renderer
+from app.desktop.stealth_live import set_hwnd_capture_excluded
 
 
 PIECES = {
@@ -854,7 +854,7 @@ class BoardOverlayWindow(QWidget):
         self._show_eval_bar = True
         self._board_rect_raw: QRect | None = None
         self._eval_left_pad = 0
-        self._exclude_from_capture = True
+        self._exclude_from_capture = False
         self._exclude_applied: bool | None = None
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -869,21 +869,25 @@ class BoardOverlayWindow(QWidget):
     def _apply_capture_affinity(self) -> None:
         if sys.platform != "win32":
             return
-        if self._exclude_applied == self._exclude_from_capture:
+        if not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
             return
-        try:
-            WDA_NONE = 0x00000000
-            WDA_EXCLUDEFROMCAPTURE = 0x00000011
-            affinity = WDA_EXCLUDEFROMCAPTURE if self._exclude_from_capture else WDA_NONE
-            ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), affinity)
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        if set_hwnd_capture_excluded(hwnd, self._exclude_from_capture):
             self._exclude_applied = self._exclude_from_capture
-        except Exception:
-            pass
 
     def set_exclude_from_capture(self, exclude: bool) -> None:
         self._exclude_from_capture = bool(exclude)
         if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
             self._apply_capture_affinity()
+
+    def event(self, ev: QEvent) -> bool:
+        res = super().event(ev)
+        if ev.type() == QEvent.Type.WinIdChange:
+            self._exclude_applied = None
+            self._apply_capture_affinity()
+        return res
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

@@ -955,6 +955,9 @@ class TemplateRecognizer:
             return False
 
         was_uncalibrated = not self.calibrated
+        if not was_uncalibrated and not force_check:
+            if self.board_pattern_score(image) < 1.75:
+                return False
         saved_prototypes = self._prototypes
         saved_metadata = self._metadata
 
@@ -1081,6 +1084,9 @@ class TemplateRecognizer:
             best_rconf = cur_rconf if cur_valid else 0.0
             margin_needed = 0.025 if cur_valid else 0.0
 
+            min_pconf_req = 0.54 if (was_uncalibrated or force_check) else 0.72
+            min_rconf_req = 0.70 if (was_uncalibrated or force_check) else 0.80
+
             def consider(
                 cand_protos: dict[str, np.ndarray],
                 cand_meta: dict[str, object],
@@ -1088,7 +1094,7 @@ class TemplateRecognizer:
                 nonlocal best_protos, best_meta, best_score, best_pconf, best_rconf
                 self._prototypes = cand_protos
                 c_valid, c_score, c_pconf, c_rconf, _c_mm = evaluate_current()
-                if not c_valid or c_pconf < 0.54 or c_rconf < 0.70:
+                if not c_valid or c_pconf < min_pconf_req or c_rconf < min_rconf_req:
                     return
                 if c_score > best_score + margin_needed:
                     best_protos = cand_protos
@@ -1139,7 +1145,7 @@ class TemplateRecognizer:
                     if best_protos is not None and best_pconf >= 0.84 and best_rconf >= 0.88:
                         break
 
-            if best_protos is None or best_pconf < 0.54 or best_rconf < 0.70:
+            if best_protos is None or best_pconf < min_pconf_req or best_rconf < min_rconf_req:
                 self._prototypes = saved_prototypes
                 self._metadata = saved_metadata
                 return False

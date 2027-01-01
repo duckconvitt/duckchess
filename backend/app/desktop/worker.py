@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 import queue
@@ -18,6 +19,11 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 from app.config import Settings
+from app.desktop.fair_play import (
+    FairPlayGuard,
+    NoOpFairPlayGuard,
+    create_default_fair_play_guard,
+)
 from app.engine import EngineUnavailableError, StockfishService
 from app.game import GameState, GameStateError
 from app.vision import (
@@ -26,6 +32,112 @@ from app.vision import (
     RecognitionError,
     TemplateRecognizer,
 )
+
+
+class _WIN32_RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+if sys.platform == "win32":
+    _W_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    _w_user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _w_gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    try:
+        _w_dwmapi: ctypes.WinDLL | None = ctypes.WinDLL("dwmapi", use_last_error=True)
+    except OSError:
+        _w_dwmapi = None
+
+    _w_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _w_user32.IsWindowVisible.restype = wintypes.BOOL
+
+    _w_user32.IsIconic.argtypes = [wintypes.HWND]
+    _w_user32.IsIconic.restype = wintypes.BOOL
+
+    _w_user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _w_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    _w_get_window_long_ptr = getattr(
+        _w_user32, "GetWindowLongPtrW", _w_user32.GetWindowLongW
+    )
+    _w_get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+    _w_get_window_long_ptr.restype = ctypes.c_ssize_t
+
+    _w_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_WIN32_RECT)]
+    _w_user32.GetWindowRect.restype = wintypes.BOOL
+
+    _w_user32.EnumWindows.argtypes = [_W_WNDENUMPROC, wintypes.LPARAM]
+    _w_user32.EnumWindows.restype = wintypes.BOOL
+
+    _w_user32.GetWindowDC.argtypes = [wintypes.HWND]
+    _w_user32.GetWindowDC.restype = wintypes.HDC
+
+    _w_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _w_user32.ReleaseDC.restype = ctypes.c_int
+
+    _w_user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    _w_user32.PrintWindow.restype = wintypes.BOOL
+
+    _w_gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _w_gdi32.CreateCompatibleDC.restype = wintypes.HDC
+
+    _w_gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    _w_gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+    _w_gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _w_gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+    _w_gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _w_gdi32.DeleteObject.restype = wintypes.BOOL
+
+    _w_gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _w_gdi32.DeleteDC.restype = wintypes.BOOL
+
+    if _w_dwmapi is not None:
+        _w_dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        _w_dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+else:
+    _W_WNDENUMPROC = None  # type: ignore[assignment]
+    _w_user32 = None
+    _w_gdi32 = None
+    _w_dwmapi = None
+    _w_get_window_long_ptr = None
 
 
 class DesktopWorkerSignals(QObject):
@@ -39,6 +151,7 @@ class DesktopWorkerSignals(QObject):
     status_changed = Signal(str)
     error = Signal(str)
     running_changed = Signal(bool)
+    fair_play_changed = Signal(bool, str)
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,9 +343,19 @@ def resolve_sync_turn(
 class DesktopAnalyzerWorker:
     """Owns screen capture, recognition and Stockfish on one background thread."""
 
-    def __init__(self, config: Settings) -> None:
+    def __init__(
+        self,
+        config: Settings,
+        *,
+        fair_play_guard: FairPlayGuard | NoOpFairPlayGuard | None = None,
+    ) -> None:
         self.config = config
         self.signals = DesktopWorkerSignals()
+        self._fair_play_guard = (
+            fair_play_guard
+            if fair_play_guard is not None
+            else create_default_fair_play_guard()
+        )
         self._commands: queue.Queue[WorkerCommand] = queue.Queue()
         self._shutdown = threading.Event()
         self._demo_recording = threading.Event()
@@ -307,6 +430,10 @@ class DesktopAnalyzerWorker:
         self._shutdown.set()
         self._commands.put(WorkerCommand("shutdown", {}))
         self._thread.join(timeout=timeout)
+        if hasattr(self._fair_play_guard, "close"):
+            self._fair_play_guard.close()
+        elif hasattr(self._fair_play_guard, "shutdown"):
+            self._fair_play_guard.shutdown()
 
     def _run(self) -> None:
         recognizer = TemplateRecognizer(self.config.calibration_path)
@@ -334,6 +461,7 @@ class DesktopAnalyzerWorker:
         analysis_shutdown = threading.Event()
         latest_request: AnalysisRequest | None = None
         verified_fen: str | None = None
+        fair_play_blocked = False
 
         def reset_filter(*, clear_force_resync: bool = True) -> None:
             nonlocal candidate_gray, candidate_frame, stable_count, last_digest
@@ -454,6 +582,9 @@ class DesktopAnalyzerWorker:
 
         def analyze(*, frame_verified: bool = False) -> None:
             nonlocal latest_request, verified_fen
+            if fair_play_blocked:
+                cancel_analysis()
+                return
             cancel_analysis()
             snapshot = game.snapshot()
             if frame_verified:
@@ -487,6 +618,37 @@ class DesktopAnalyzerWorker:
                 )
             )
 
+        def enforce_fair_play(
+            target_region: ScreenRegion | None,
+            *,
+            force: bool = False,
+        ) -> bool:
+            nonlocal fair_play_blocked
+            if target_region is None:
+                return False
+            verdict = self._fair_play_guard.check_region(
+                target_region.left,
+                target_region.top,
+                target_region.width,
+                target_region.height,
+                force=force,
+            )
+            if verdict.blocked:
+                cancel_analysis()
+                reset_filter()
+                if not fair_play_blocked or force:
+                    fair_play_blocked = True
+                    self.signals.fair_play_changed.emit(True, verdict.reason)
+                return True
+            if fair_play_blocked:
+                fair_play_blocked = False
+                reset_filter()
+                self.signals.fair_play_changed.emit(False, "")
+                self.signals.status_changed.emit(
+                    "Đã thoát trận đấu trực tiếp — tiếp tục theo dõi bàn cờ"
+                )
+            return False
+
         self.signals.state_changed.emit(game.snapshot().to_dict())
         if recognizer.calibrated:
             self.signals.status_changed.emit(
@@ -511,6 +673,7 @@ class DesktopAnalyzerWorker:
                         if command.kind == "region":
                             region = command.payload["region"]
                             board_region = None
+                            self._fair_play_guard.reset_cache()
                             reset_filter()
                             self.signals.status_changed.emit(
                                 f"Đã chọn vùng {region.width}×{region.height}; hãy hiệu chỉnh hoặc bắt đầu"
@@ -549,6 +712,10 @@ class DesktopAnalyzerWorker:
                         elif command.kind == "start":
                             if region is None:
                                 self.signals.error.emit("Chưa chọn vùng màn hình")
+                            elif enforce_fair_play(region, force=True):
+                                running = True
+                                next_capture = 0.0
+                                self.signals.running_changed.emit(True)
                             else:
                                 bootstrapped_midgame_frame: np.ndarray | None = None
                                 synced_from_opening = False
@@ -636,6 +803,9 @@ class DesktopAnalyzerWorker:
                         elif command.kind == "pause":
                             running = False
                             reset_filter()
+                            if fair_play_blocked:
+                                fair_play_blocked = False
+                                self.signals.fair_play_changed.emit(False, "")
                             if latest_request is not None and latest_request.premove_board is not None:
                                 cancel_analysis()
                             self.signals.running_changed.emit(False)
@@ -643,6 +813,10 @@ class DesktopAnalyzerWorker:
                         elif command.kind == "retry_sync":
                             if region is None:
                                 self.signals.error.emit("Chưa chọn vùng màn hình")
+                            elif enforce_fair_play(region, force=True):
+                                running = True
+                                next_capture = 0.0
+                                self.signals.running_changed.emit(True)
                             else:
                                 retry_boot_frame: np.ndarray | None = None
                                 if not recognizer.calibrated:
@@ -732,6 +906,8 @@ class DesktopAnalyzerWorker:
                             if region is None:
                                 self.signals.error.emit("Chưa chọn vùng màn hình")
                                 continue
+                            if enforce_fair_play(region, force=True):
+                                continue
                             try:
                                 frame = extract_board_frame(
                                     self._grab_live(capturer, region),
@@ -792,6 +968,11 @@ class DesktopAnalyzerWorker:
                                 self.signals.region_detected.emit(
                                     region.left, region.top, region.width, region.height
                                 )
+                                if enforce_fair_play(found_region, force=True):
+                                    running = True
+                                    next_capture = 0.0
+                                    self.signals.running_changed.emit(True)
+                                    continue
 
                                 starting_board = chess.Board()
                                 with recognizer.frame_cache(board_frame):
@@ -1000,6 +1181,30 @@ class DesktopAnalyzerWorker:
                     now = time.monotonic()
                     if not running or region is None or now < next_capture:
                         continue
+                    was_fair_play_blocked = fair_play_blocked
+                    if enforce_fair_play(region):
+                        next_capture = now + 1.0
+                        continue
+                    if was_fair_play_blocked and not recognizer.calibrated:
+                        try:
+                            boot_f = extract_board_frame(
+                                self._grab_live(capturer, region),
+                                force_locate=True,
+                            )
+                            if recognizer.select_best_theme(
+                                boot_f,
+                                force_check=True,
+                                update_orientation=True,
+                            ):
+                                self.signals.calibration_ready.emit(recognizer.metadata)
+                                self.signals.orientation_changed.emit(
+                                    recognizer.orientation
+                                )
+                                force_resync_requested = True
+                                force_resync_wait_reads = 0
+                                sync_game_origin = True
+                        except (OSError, CalibrationError, RecognitionError):
+                            pass
                     next_capture = now + 0.05
 
                     try:
@@ -1055,6 +1260,7 @@ class DesktopAnalyzerWorker:
                                     recognition.confidence < 0.82
                                     or occ_piece_conf < 0.74
                                 )
+                                and recognizer.board_pattern_score(candidate_frame) >= 1.85
                                 and not recognizer.check_standard_start(candidate_frame)
                                 and recognizer.select_best_theme(candidate_frame)
                             ):
@@ -2052,11 +2258,23 @@ class DesktopAnalyzerWorker:
             self.signals.running_changed.emit(False)
 
     def _grab_live(self, capturer: mss.mss, region: ScreenRegion) -> np.ndarray:
-        if self._demo_recording.is_set() and sys.platform == "win32":
+        custom_grab = (
+            ("_grab" in self.__dict__)
+            or (DesktopAnalyzerWorker.__dict__.get("_grab") is not _DEFAULT_WORKER_GRAB)
+            or (
+                type(self) is not DesktopAnalyzerWorker
+                and type(self)._grab is not DesktopAnalyzerWorker._grab
+            )
+        )
+        if not custom_grab and self._demo_recording.is_set() and sys.platform == "win32":
             underlying = self._grab_underlying_window(region)
             if underlying is not None:
                 return underlying
-        return DesktopAnalyzerWorker._grab(capturer, region) if type(self)._grab is not DesktopAnalyzerWorker._grab else self._grab(capturer, region)
+        if "_grab" in self.__dict__:
+            return self._grab(capturer, region)
+        if DesktopAnalyzerWorker.__dict__.get("_grab") is not _DEFAULT_WORKER_GRAB:
+            return DesktopAnalyzerWorker._grab(capturer, region)
+        return self._grab(capturer, region)
 
     @staticmethod
     def _grab(capturer: mss.mss, region: ScreenRegion) -> np.ndarray:
@@ -2065,101 +2283,125 @@ class DesktopAnalyzerWorker:
 
     @staticmethod
     def _grab_underlying_window(region: ScreenRegion) -> np.ndarray | None:
-        """Capture the target window underneath the overlay using Win32 PrintWindow."""
+        """Capture the target window underneath the overlay using 64-bit Win32 PrintWindow."""
+        if (
+            sys.platform != "win32"
+            or _w_user32 is None
+            or _w_gdi32 is None
+            or _w_get_window_long_ptr is None
+            or _W_WNDENUMPROC is None
+        ):
+            return None
         try:
-            user32 = ctypes.windll.user32
-            gdi32 = ctypes.windll.gdi32
             own_pid = os.getpid()
             cx = region.left + region.width // 2
             cy = region.top + region.height // 2
 
-            class RECT(ctypes.Structure):
-                _fields_ = [
-                    ("left", ctypes.c_long),
-                    ("top", ctypes.c_long),
-                    ("right", ctypes.c_long),
-                    ("bottom", ctypes.c_long),
-                ]
+            found: list[tuple[int, _WIN32_RECT]] = []
+            cloaked = ctypes.c_int(0)
 
-            class BITMAPINFOHEADER(ctypes.Structure):
-                _fields_ = [
-                    ("biSize", ctypes.c_uint32),
-                    ("biWidth", ctypes.c_int32),
-                    ("biHeight", ctypes.c_int32),
-                    ("biPlanes", ctypes.c_uint16),
-                    ("biBitCount", ctypes.c_uint16),
-                    ("biCompression", ctypes.c_uint32),
-                    ("biSizeImage", ctypes.c_uint32),
-                    ("biXPelsPerMeter", ctypes.c_int32),
-                    ("biYPelsPerMeter", ctypes.c_int32),
-                    ("biClrUsed", ctypes.c_uint32),
-                    ("biClrImportant", ctypes.c_uint32),
-                ]
-
-            found: list[tuple[int, RECT]] = []
-            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
-            def _enum_cb(hwnd: int, _lparam: int) -> bool:
-                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            def _enum_cb(hwnd: int | None, _lparam: int) -> bool:
+                h_val = int(hwnd or 0)
+                if not h_val:
                     return True
-                pid = ctypes.c_uint32(0)
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if pid.value == own_pid:
+                h_wnd = wintypes.HWND(h_val)
+                if not _w_user32.IsWindowVisible(h_wnd) or _w_user32.IsIconic(h_wnd):
                     return True
-                rect = RECT()
-                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                pid = wintypes.DWORD(0)
+                _w_user32.GetWindowThreadProcessId(h_wnd, ctypes.byref(pid))
+                if int(pid.value) == own_pid:
+                    return True
+                ex_style = int(_w_get_window_long_ptr(h_wnd, -20))
+                if (ex_style & 0x00080020) == 0x00080020:
+                    return True
+                if _w_dwmapi is not None:
+                    cloaked.value = 0
+                    if (
+                        _w_dwmapi.DwmGetWindowAttribute(
+                            h_wnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+                        )
+                        == 0
+                        and cloaked.value != 0
+                    ):
+                        return True
+                rect = _WIN32_RECT()
+                if not _w_user32.GetWindowRect(h_wnd, ctypes.byref(rect)):
                     return True
                 if rect.right - rect.left < region.width // 2 or rect.bottom - rect.top < region.height // 2:
                     return True
                 if rect.left <= cx <= rect.right and rect.top <= cy <= rect.bottom:
-                    found.append((hwnd, rect))
+                    found.append((h_val, rect))
                     return False
                 return True
 
-            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            cb_proc = _W_WNDENUMPROC(_enum_cb)
+            _w_user32.EnumWindows(cb_proc, 0)
             if not found:
                 return None
 
-            hwnd, win_rect = found[0]
+            hwnd_val, win_rect = found[0]
             win_w = win_rect.right - win_rect.left
             win_h = win_rect.bottom - win_rect.top
             if win_w <= 0 or win_h <= 0:
                 return None
 
-            hwnd_dc = user32.GetWindowDC(hwnd)
+            hwnd_handle = wintypes.HWND(hwnd_val)
+            hwnd_dc = _w_user32.GetWindowDC(hwnd_handle)
             if not hwnd_dc:
                 return None
-            mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
-            bmi = BITMAPINFOHEADER()
-            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-            bmi.biWidth = win_w
-            bmi.biHeight = -win_h  # top-down DIB
-            bmi.biPlanes = 1
-            bmi.biBitCount = 32
-            bmi.biCompression = 0  # BI_RGB
+            buf: np.ndarray | None = None
+            try:
+                mem_dc = _w_gdi32.CreateCompatibleDC(hwnd_dc)
+                if not mem_dc:
+                    return None
+                try:
+                    bmi = _BITMAPINFOHEADER()
+                    bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                    bmi.biWidth = win_w
+                    bmi.biHeight = -win_h  # top-down DIB
+                    bmi.biPlanes = 1
+                    bmi.biBitCount = 32
+                    bmi.biCompression = 0  # BI_RGB
 
-            bits = ctypes.c_void_p()
-            h_bitmap = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-            if not h_bitmap:
-                gdi32.DeleteDC(mem_dc)
-                user32.ReleaseDC(hwnd, hwnd_dc)
-                return None
+                    bits = ctypes.c_void_p()
+                    h_bitmap = _w_gdi32.CreateDIBSection(
+                        mem_dc,
+                        ctypes.byref(bmi),
+                        0,
+                        ctypes.byref(bits),
+                        None,
+                        0,
+                    )
+                    if not h_bitmap:
+                        return None
+                    try:
+                        old_obj = _w_gdi32.SelectObject(mem_dc, h_bitmap)
+                        try:
+                            PW_RENDERFULLCONTENT = 0x00000002
+                            ok = _w_user32.PrintWindow(
+                                hwnd_handle, mem_dc, PW_RENDERFULLCONTENT
+                            )
+                            if not ok:
+                                ok = _w_user32.PrintWindow(hwnd_handle, mem_dc, 0)
 
-            old_obj = gdi32.SelectObject(mem_dc, h_bitmap)
-            PW_RENDERFULLCONTENT = 0x00000002
-            ok = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
-            if not ok:
-                ok = user32.PrintWindow(hwnd, mem_dc, 0)
-
-            buf = None
-            if ok and bits.value:
-                raw = (ctypes.c_uint8 * (win_w * win_h * 4)).from_address(bits.value)
-                buf = np.frombuffer(raw, dtype=np.uint8).reshape((win_h, win_w, 4)).copy()
-
-            gdi32.SelectObject(mem_dc, old_obj)
-            gdi32.DeleteObject(h_bitmap)
-            gdi32.DeleteDC(mem_dc)
-            user32.ReleaseDC(hwnd, hwnd_dc)
+                            if ok and bits.value:
+                                raw = (ctypes.c_uint8 * (win_w * win_h * 4)).from_address(
+                                    bits.value
+                                )
+                                buf = (
+                                    np.frombuffer(raw, dtype=np.uint8)
+                                    .reshape((win_h, win_w, 4))
+                                    .copy()
+                                )
+                        finally:
+                            if old_obj:
+                                _w_gdi32.SelectObject(mem_dc, old_obj)
+                    finally:
+                        _w_gdi32.DeleteObject(h_bitmap)
+                finally:
+                    _w_gdi32.DeleteDC(mem_dc)
+            finally:
+                _w_user32.ReleaseDC(hwnd_handle, hwnd_dc)
 
             if buf is None:
                 return None
@@ -2186,4 +2428,7 @@ class DesktopAnalyzerWorker:
             bgra = np.asarray(capturer.grab(monitor))
             monitors.append((dict(monitor), cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)))
         return monitors
+
+
+_DEFAULT_WORKER_GRAB = DesktopAnalyzerWorker.__dict__["_grab"]
 

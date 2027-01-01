@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import chess
 import mss
-from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -41,6 +43,8 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import settings
+from app.desktop.fair_play import FAIR_PLAY_BLOCK_MESSAGE, is_fair_play_edition
+from app.desktop.media_capture import CleanVideoRecorder, save_clean_screenshot
 from app.desktop.openings import (
     BLACK_OPENINGS,
     WARNING_OPENING_KEYS,
@@ -48,8 +52,26 @@ from app.desktop.openings import (
     apply_opening_preference,
 )
 from app.desktop.play_tab import SnapshotPlayTab
+from app.desktop.sounds import classify_move_sound
+from app.desktop.stealth_live import (
+    StealthLiveController,
+    get_windows_build_number,
+    is_windows_stealth_supported,
+)
 from app.desktop.tactics_tab import TacticsTab
 from app.desktop.updater import UpdateChecker, UpdateInfo, is_safe_release_url
+from app.desktop.vector_icons import (
+    make_camera_icon,
+    make_crown_pixmap,
+    make_live_icon,
+    make_video_icon,
+)
+from app.desktop.vip_dialog import (
+    StealthLiveGuideDialog,
+    VipPaywallDialog,
+    WindowsStealthDisclaimerDialog,
+)
+from app.desktop.vip_service import PcVipManager, VipTier
 from app.desktop.widgets import BoardOverlayWindow, ChessBoardWidget, EvalBarWidget
 from app.desktop.worker import DesktopAnalyzerWorker, ScreenRegion
 
@@ -182,7 +204,10 @@ class SingleInstanceGuard(QObject):
 
     def __init__(self) -> None:
         super().__init__()
-        lock_path = str(Path(QDir.tempPath()) / "chessai-desktop-analyzer.lock")
+        suffix = "-Anti" if is_fair_play_edition() else ""
+        self._server_name = f"{INSTANCE_SERVER_NAME}{suffix}"
+        lock_name = f"chessai-desktop-analyzer{suffix.lower()}.lock"
+        lock_path = str(Path(QDir.tempPath()) / lock_name)
         self._lock = QLockFile(lock_path)
         self._server = QLocalServer(self)
         self._server.newConnection.connect(self._receive_activation)
@@ -190,7 +215,7 @@ class SingleInstanceGuard(QObject):
     def acquire(self) -> bool:
         if not self._lock.tryLock(0):
             client = QLocalSocket()
-            client.connectToServer(INSTANCE_SERVER_NAME)
+            client.connectToServer(self._server_name)
             if client.waitForConnected(300):
                 client.write(b"activate")
                 client.flush()
@@ -199,8 +224,8 @@ class SingleInstanceGuard(QObject):
             return False
 
         # The process lock already proves no live instance owns this endpoint.
-        QLocalServer.removeServer(INSTANCE_SERVER_NAME)
-        self._server.listen(INSTANCE_SERVER_NAME)
+        QLocalServer.removeServer(self._server_name)
+        self._server.listen(self._server_name)
         return True
 
     def _receive_activation(self) -> None:
@@ -221,7 +246,8 @@ class DesktopMainWindow(QMainWindow):
         enable_tray: bool = False,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("duckchess — Desktop Analyzer")
+        self._anti_edition = is_fair_play_edition()
+        self.setWindowTitle(self._normal_window_title())
         logo_path = _resolve_logo_path()
         if logo_path is not None:
             self.setWindowIcon(QIcon(str(logo_path)))
@@ -262,6 +288,7 @@ class DesktopMainWindow(QMainWindow):
         self._latest_suggestions: list[dict[str, Any]] = []
         self._latest_premove: tuple[str, str] | None = None
         self._latest_evaluation: dict[str, object] | None = None
+        self._fair_play_blocked = False
         self._current_orientation: str = "white"
         self._minimized_for_sync = False
         self._restore_visible_after_sync = False
@@ -285,16 +312,49 @@ class DesktopMainWindow(QMainWindow):
         self._sync_restore_timer.setSingleShot(True)
         self._sync_restore_timer.timeout.connect(self._restore_from_sync_minimize)
 
+        self._vip_manager = PcVipManager(settings_store=self._settings)
+        self._vip_bg_synced = Signal if False else None
+        self._video_recorder = CleanVideoRecorder()
+        self._video_clock_timer = QTimer(self)
+        self._video_clock_timer.setInterval(500)
+        self._video_clock_timer.timeout.connect(self._tick_video_recording_timer)
+        self._stealth_controller = StealthLiveController(
+            self,
+            normal_title_getter=self._normal_window_title,
+            overlay_getter=lambda: self._overlay,
+            tray_getter=lambda: self._tray_icon,
+            can_activate_live=lambda: self._vip_manager.is_tier_active("live"),
+        )
+        self._stealth_controller.live_mode_changed.connect(self._on_live_mode_changed)
+        self._stealth_controller.emergency_cloak_changed.connect(
+            self._on_emergency_cloak_changed
+        )
+        self._vip_expiry_timer = QTimer(self)
+        self._vip_expiry_timer.setInterval(15_000)
+        self._vip_expiry_timer.timeout.connect(self._enforce_active_vip_leases)
+
         self._build_ui()
         if self._tray_enabled:
             self._setup_system_tray()
         self._connect_signals()
         self._restore_settings()
+        self._refresh_media_buttons_ui()
+        self._stealth_controller.apply_affinity_to_all_windows()
+        self._vip_expiry_timer.start()
         self._status_changed(
             "Bấm Đồng bộ ván đấu để tự tìm bàn cờ và bắt đầu phân tích"
         )
         if self._auto_check_updates and self.auto_update_checkbox.isChecked():
             self._update_timer.start()
+        if self._auto_check_updates:
+            QTimer.singleShot(2200, self._refresh_vip_lease_silent)
+
+    def _normal_window_title(self) -> str:
+        return (
+            "duckchessanti — Fair-Play Edition"
+            if self._anti_edition
+            else "duckchess — Desktop Analyzer"
+        )
 
     def _build_ui(self) -> None:
         outer = QWidget()
@@ -319,9 +379,10 @@ class DesktopMainWindow(QMainWindow):
             header.addWidget(logo_label)
         title_box = QVBoxLayout()
         title_box.setSpacing(0)
-        title = QLabel("duckchess")
+        title = QLabel("duckchessanti" if self._anti_edition else "duckchess")
         title.setObjectName("appTitle")
-        subtitle = QLabel(f"DESKTOP ANALYZER · v{settings.app_version}")
+        edition_tag = "FAIR-PLAY EDITION" if self._anti_edition else "DESKTOP ANALYZER"
+        subtitle = QLabel(f"{edition_tag} · v{settings.app_version}")
         subtitle.setObjectName("eyebrow")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
@@ -356,6 +417,21 @@ class DesktopMainWindow(QMainWindow):
         banner_layout.addWidget(self.update_dismiss_button)
         self.update_banner.setVisible(False)
         outer_layout.addWidget(self.update_banner)
+
+        self.fair_play_banner = QFrame()
+        self.fair_play_banner.setObjectName("fairPlayBanner")
+        fp_layout = QVBoxLayout(self.fair_play_banner)
+        fp_layout.setContentsMargins(10, 8, 10, 8)
+        fp_layout.setSpacing(2)
+        self.fair_play_banner_label = QLabel(
+            "🛡 FAIR-PLAY GUARD: Phát hiện trận đấu trực tuyến với người thật — "
+            "đã tạm ngắt quét & ẩn gợi ý. Tự mở lại khi ván kết thúc, sang Bàn phân tích hoặc Đánh với Bot."
+        )
+        self.fair_play_banner_label.setObjectName("fairPlayBannerText")
+        self.fair_play_banner_label.setWordWrap(True)
+        fp_layout.addWidget(self.fair_play_banner_label)
+        self.fair_play_banner.setVisible(False)
+        outer_layout.addWidget(self.fair_play_banner)
 
         self.tabs = QTabWidget()
         outer_layout.addWidget(self.tabs, 1)
@@ -405,13 +481,46 @@ class DesktopMainWindow(QMainWindow):
         elo_row.addWidget(self.realtime_elo_label)
         controls_layout.addLayout(elo_row)
 
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+
         self.sync_button = QPushButton("↻ Đồng bộ ván đấu")
         self.sync_button.setObjectName("accentButton")
         self.sync_button.setMinimumHeight(38)
         self.sync_button.setToolTip(
             "Tự tìm bàn cờ trên màn hình, hiệu chỉnh nếu cần, đồng bộ thế cờ và bắt đầu theo dõi"
         )
-        controls_layout.addWidget(self.sync_button)
+
+        self.clean_shot_button = QPushButton("")
+        self.clean_shot_button.setObjectName("mediaToolButton")
+        self.clean_shot_button.setFixedSize(38, 38)
+        self.clean_shot_button.setIcon(make_camera_icon("#e9ece3", 19))
+        self.clean_shot_button.setIconSize(QSize(19, 19))
+        self.clean_shot_button.setToolTip(
+            "Chụp ảnh sạch 0% dấu vết (Miễn phí) — Lưu vào thư mục Downloads"
+        )
+
+        self.clean_video_button = QPushButton("")
+        self.clean_video_button.setObjectName("mediaToolButton")
+        self.clean_video_button.setFixedSize(38, 38)
+        self.clean_video_button.setIconSize(QSize(19, 19))
+        self.clean_video_button.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+
+        self.stealth_live_button = QPushButton("")
+        self.stealth_live_button.setObjectName("mediaToolButton")
+        self.stealth_live_button.setFixedSize(38, 38)
+        self.stealth_live_button.setIconSize(QSize(19, 19))
+        self.stealth_live_button.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+
+        action_row.addWidget(self.sync_button, 1)
+        action_row.addWidget(self.clean_shot_button)
+        action_row.addWidget(self.clean_video_button)
+        action_row.addWidget(self.stealth_live_button)
+        controls_layout.addLayout(action_row)
         layout.addWidget(controls)
 
         self._build_settings_dialog()
@@ -451,6 +560,9 @@ class DesktopMainWindow(QMainWindow):
 
     def _build_settings_dialog(self) -> None:
         dialog = QDialog(self)
+        dialog.setWindowFlags(
+            dialog.windowFlags() | Qt.WindowType.NoDropShadowWindowHint
+        )
         dialog.setWindowTitle("Cài đặt phân tích & hiển thị")
         dialog.setModal(False)
         dialog.setMinimumWidth(340)
@@ -600,6 +712,22 @@ class DesktopMainWindow(QMainWindow):
         self.update_status_label.setVisible(False)
         card_layout.addWidget(self.update_status_label)
 
+        vip_caption = QLabel("GÓI VIP & MÃ KHÔI PHỤC")
+        vip_caption.setObjectName("eyebrow")
+        card_layout.addWidget(vip_caption)
+
+        vip_manage_row = QHBoxLayout()
+        vip_manage_row.setSpacing(6)
+        self.manage_video_vip_btn = QPushButton("Gói Quay Video (10k)")
+        self.manage_video_vip_btn.setIcon(make_video_icon("#d9ff61", 15))
+        self.manage_video_vip_btn.setIconSize(QSize(15, 15))
+        self.manage_live_vip_btn = QPushButton("Gói Livestream (50k)")
+        self.manage_live_vip_btn.setIcon(make_live_icon("#d9ff61", 15))
+        self.manage_live_vip_btn.setIconSize(QSize(15, 15))
+        vip_manage_row.addWidget(self.manage_video_vip_btn, 1)
+        vip_manage_row.addWidget(self.manage_live_vip_btn, 1)
+        card_layout.addLayout(vip_manage_row)
+
         dialog_layout.addWidget(card)
 
         close_row = QHBoxLayout()
@@ -693,6 +821,9 @@ class DesktopMainWindow(QMainWindow):
             self._update_dialog = None
 
         dialog = QDialog(self)
+        dialog.setWindowFlags(
+            dialog.windowFlags() | Qt.WindowType.NoDropShadowWindowHint
+        )
         dialog.setWindowTitle("Cập nhật duckchess")
         dialog.setStyleSheet(STYLESHEET)
         dialog.setMinimumWidth(380)
@@ -752,6 +883,13 @@ class DesktopMainWindow(QMainWindow):
     def _ensure_overlay(self) -> BoardOverlayWindow:
         if self._overlay is None:
             self._overlay = BoardOverlayWindow()
+            shield_overlay = bool(
+                self._stealth_controller.is_live_active
+                or self._video_recorder.is_recording
+                or self._stealth_controller.is_capture_shield_active
+            )
+            if shield_overlay:
+                self._overlay.set_exclude_from_capture(True)
         return self._overlay
 
     def _clear_overlay(self) -> None:
@@ -765,6 +903,13 @@ class DesktopMainWindow(QMainWindow):
             self._overlay.hide()
 
     def _sync_overlay(self) -> None:
+        if self._fair_play_blocked or self._stealth_controller.is_emergency_cloaked:
+            if self._overlay is not None:
+                if self._fair_play_blocked:
+                    self._overlay.set_move_suggestions([])
+                    self._overlay.set_evaluation(None)
+                self._overlay.hide()
+            return
         if self._hidden_to_tray and not self._tray_overlay_active:
             if self._overlay is not None:
                 self._overlay.hide()
@@ -815,11 +960,19 @@ class DesktopMainWindow(QMainWindow):
         self.play_tab.eval_bar.setVisible(checked)
         self._sync_overlay()
 
+    def _sync_capture_and_overlay_shield(self) -> None:
+        shield_overlay = bool(
+            self._stealth_controller.is_live_active
+            or self._video_recorder.is_recording
+            or self._stealth_controller.is_capture_shield_active
+        )
+        self._ensure_overlay().set_exclude_from_capture(shield_overlay)
+        if hasattr(self._worker, "set_demo_recording_mode"):
+            self._worker.set_demo_recording_mode(not shield_overlay)
+
     def _demo_record_toggled(self, checked: bool) -> None:
         self._settings.setValue("display/demo_recording_mode", checked)
-        if hasattr(self._worker, "set_demo_recording_mode"):
-            self._worker.set_demo_recording_mode(checked)
-        self._ensure_overlay().set_exclude_from_capture(not checked)
+        self._sync_capture_and_overlay_shield()
         self._sync_overlay()
 
     def _update_opening_combo_warning_style(self, combo: QComboBox) -> None:
@@ -878,6 +1031,21 @@ class DesktopMainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._tab_changed)
         self.settings_button.clicked.connect(self._open_settings)
         self.sync_button.clicked.connect(self._sync_game)
+        self.clean_shot_button.clicked.connect(self._on_clean_screenshot_clicked)
+        self.clean_video_button.clicked.connect(self._on_clean_video_clicked)
+        self.clean_video_button.customContextMenuRequested.connect(
+            lambda _pos: self._open_vip_paywall("video")
+        )
+        self.stealth_live_button.clicked.connect(self._on_stealth_live_clicked)
+        self.stealth_live_button.customContextMenuRequested.connect(
+            lambda _pos: self._open_vip_paywall("live")
+        )
+        self.manage_video_vip_btn.clicked.connect(
+            lambda: self._open_vip_paywall("video")
+        )
+        self.manage_live_vip_btn.clicked.connect(
+            lambda: self._open_vip_paywall("live")
+        )
         self.realtime_elo_slider.valueChanged.connect(self._realtime_elo_changed)
         self.realtime_elo_slider.sliderReleased.connect(self._apply_realtime_elo)
         self._elo_debounce_timer.timeout.connect(self._apply_realtime_elo)
@@ -911,6 +1079,8 @@ class DesktopMainWindow(QMainWindow):
         signals.status_changed.connect(self._status_changed)
         signals.error.connect(self._show_error)
         signals.running_changed.connect(self._running_changed)
+        if hasattr(signals, "fair_play_changed"):
+            signals.fair_play_changed.connect(self._fair_play_changed)
 
     def _setup_system_tray(self) -> None:
         logo_path = _resolve_logo_path()
@@ -1246,6 +1416,25 @@ class DesktopMainWindow(QMainWindow):
         if current_fen:
             self._settings.setValue("game/fen", current_fen)
         same_fen = bool(current_fen and current_fen == previous_fen)
+        if not same_fen and self._video_recorder.is_recording and current_fen:
+            sound_kind = "move"
+            last_uci = position.get("last_move")
+            try:
+                curr_b = chess.Board(current_fen)
+                if previous_fen and last_uci:
+                    prev_b = chess.Board(previous_fen)
+                    mv = chess.Move.from_uci(str(last_uci))
+                    if mv in prev_b.legal_moves:
+                        sound_kind = classify_move_sound(prev_b, mv, curr_b)
+                    elif curr_b.is_check():
+                        sound_kind = "check"
+                elif curr_b.is_game_over(claim_draw=True):
+                    sound_kind = "game_end"
+                elif curr_b.is_check():
+                    sound_kind = "check"
+            except ValueError:
+                pass
+            self._video_recorder.notify_move_sound(sound_kind)
         self.board.set_position(
             str(position["board_fen"]),
             last_move=position.get("last_move"),
@@ -1266,6 +1455,8 @@ class DesktopMainWindow(QMainWindow):
         self.turn_label.setText(f"{side} đến lượt · Nước {position.get('fullmove_number', 1)}")
 
     def _analysis_ready(self, analysis: dict[str, Any]) -> None:
+        if self._fair_play_blocked:
+            return
         fen_str = str(self._position.get("fen") or "")
         suggestions = validated_analysis_suggestions(fen_str, analysis)
         if suggestions is None:
@@ -1300,6 +1491,8 @@ class DesktopMainWindow(QMainWindow):
         self._sync_overlay()
 
     def _premove_ready(self, fen: str, move: str, reason: str) -> None:
+        if self._fair_play_blocked:
+            return
         if (
             self._running
             and not self._is_player_turn()
@@ -1365,6 +1558,18 @@ class DesktopMainWindow(QMainWindow):
         if missing:
             message += " · chưa có mẫu: " + ", ".join(str(label) for label in missing)
         self._status_changed(message)
+
+    def _fair_play_changed(self, blocked: bool, reason: str) -> None:
+        self._fair_play_blocked = bool(blocked)
+        self.fair_play_banner.setVisible(self._fair_play_blocked)
+        if self._fair_play_blocked:
+            self._best_move = None
+            self.board.set_move_suggestions([])
+            self._clear_overlay()
+            self._show_error(reason or FAIR_PLAY_BLOCK_MESSAGE)
+        else:
+            self._status_changed("Đã thoát trận đấu trực tiếp — tiếp tục phân tích bàn cờ")
+            self._sync_overlay()
 
     def _status_changed(self, message: str) -> None:
         self.status_label.setProperty("error", False)
@@ -1452,9 +1657,7 @@ class DesktopMainWindow(QMainWindow):
         self.demo_record_checkbox.blockSignals(True)
         self.demo_record_checkbox.setChecked(bool(demo_enabled))
         self.demo_record_checkbox.blockSignals(False)
-        if hasattr(self._worker, "set_demo_recording_mode"):
-            self._worker.set_demo_recording_mode(bool(demo_enabled))
-        self._ensure_overlay().set_exclude_from_capture(not bool(demo_enabled))
+        self._sync_capture_and_overlay_shield()
         close_to_tray = self._settings.value("window/close_to_tray", True, type=bool)
         self.close_to_tray_checkbox.blockSignals(True)
         self.close_to_tray_checkbox.setChecked(bool(close_to_tray))
@@ -1552,6 +1755,9 @@ class DesktopMainWindow(QMainWindow):
             not self._tray_notified_once
             and self._tray_icon is not None
             and self._tray_icon.isVisible()
+            and not self._stealth_controller.is_live_active
+            and not self._video_recorder.is_recording
+            and not self._stealth_controller.is_capture_shield_active
         ):
             self._tray_notified_once = True
             self._tray_icon.showMessage(
@@ -1561,12 +1767,289 @@ class DesktopMainWindow(QMainWindow):
                 2500,
             )
 
+    def _refresh_vip_lease_silent(self) -> None:
+        def worker() -> None:
+            try:
+                self._vip_manager.sync_init(include_qr=False, qr_tier="video")
+                QTimer.singleShot(0, self._refresh_media_buttons_ui)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="vip-silent-refresh", daemon=True).start()
+
+    def _refresh_media_buttons_ui(self) -> None:
+        video_vip = self._vip_manager.is_tier_active("video")
+        live_vip = self._vip_manager.is_tier_active("live")
+        recording = self._video_recorder.is_recording
+        live_on = self._stealth_controller.is_live_active
+
+        # 1. Clean Video button
+        self.clean_video_button.setProperty("recording", recording)
+        if recording:
+            secs = self._video_recorder.elapsed_seconds
+            mm, ss = divmod(secs, 60)
+            self.clean_video_button.setFixedSize(86, 38)
+            self.clean_video_button.setIcon(
+                make_video_icon("#ff4d42", 16, recording=True)
+            )
+            self.clean_video_button.setIconSize(QSize(16, 16))
+            self.clean_video_button.setText(f"{mm:02d}:{ss:02d}")
+            self.clean_video_button.setToolTip(
+                "Đang quay video sạch ẩn tool — Bấm để dừng và lưu MP4 vào thư mục Downloads"
+            )
+        else:
+            self.clean_video_button.setFixedSize(38, 38)
+            self.clean_video_button.setText("")
+            self.clean_video_button.setIcon(
+                make_video_icon(
+                    "#d9ff61" if video_vip else "#e9ece3",
+                    19,
+                    locked_vip=not video_vip,
+                )
+            )
+            self.clean_video_button.setIconSize(QSize(19, 19))
+            self.clean_video_button.setToolTip(
+                "Quay video sạch ẩn tool MP4 (Đã mở khóa VIP · Chuột phải xem mã khôi phục)"
+                if video_vip
+                else "Quay video sạch ẩn tool MP4 (VIP 10.000đ / 30 ngày · Không cần đăng nhập)"
+            )
+        self.clean_video_button.style().unpolish(self.clean_video_button)
+        self.clean_video_button.style().polish(self.clean_video_button)
+
+        # 2. Stealth Live button
+        self.stealth_live_button.setProperty("liveActive", live_on)
+        if live_on:
+            self.stealth_live_button.setFixedSize(76, 38)
+            self.stealth_live_button.setIcon(
+                make_live_icon("#ff554a", 16, active=True)
+            )
+            self.stealth_live_button.setIconSize(QSize(16, 16))
+            self.stealth_live_button.setText("LIVE")
+            self.stealth_live_button.setToolTip(
+                f"Đang bật Livestream tàng hình 4 lớp · Phím ẩn/hiện khẩn cấp: {self._stealth_controller.hotkey_label} (Bấm để tắt)"
+                if self._stealth_controller.hotkey_registered
+                else "Đang bật Livestream tàng hình · Cảnh báo: Phím tắt Alt+Q và Ctrl+Shift+H đang bị ứng dụng khác chiếm! (Bấm để tắt)"
+            )
+        else:
+            self.stealth_live_button.setFixedSize(38, 38)
+            self.stealth_live_button.setText("")
+            self.stealth_live_button.setIcon(
+                make_live_icon(
+                    "#d9ff61" if live_vip else "#e9ece3",
+                    19,
+                    locked_vip=not live_vip,
+                )
+            )
+            self.stealth_live_button.setIconSize(QSize(19, 19))
+            self.stealth_live_button.setToolTip(
+                "Chế độ Livestream tàng hình 1 màn hình PC (Đã mở khóa VIP · Chuột phải xem mã khôi phục)"
+                if live_vip
+                else "Chế độ Livestream tàng hình 1 màn hình PC (VIP 50.000đ / 30 ngày · Không cần đăng nhập)"
+            )
+        self.stealth_live_button.style().unpolish(self.stealth_live_button)
+        self.stealth_live_button.style().polish(self.stealth_live_button)
+
+    def _open_vip_paywall(
+        self,
+        tier: VipTier,
+        *,
+        on_start: Any = None,
+    ) -> None:
+        dlg = VipPaywallDialog(
+            self._vip_manager,
+            tier,
+            self,
+            on_start_feature=on_start,
+        )
+        self._stealth_controller.apply_affinity_to_widget(dlg)
+        dlg.vip_activated.connect(lambda _t: self._refresh_media_buttons_ui())
+        dlg.exec()
+        self._refresh_media_buttons_ui()
+
+    def _enforce_active_vip_leases(self) -> None:
+        if (
+            self._video_recorder.is_recording
+            and not self._vip_manager.is_tier_active("video")
+        ):
+            self._stop_clean_video_recording()
+            self._status_changed(
+                "Gói VIP Quay video đã hết hạn — đã tự động lưu video vừa quay vào Downloads."
+            )
+
+        if (
+            self._stealth_controller.is_live_active
+            and not self._vip_manager.is_tier_active("live")
+        ):
+            self._stealth_controller.set_live_mode(False)
+            self._sync_capture_and_overlay_shield()
+            self._refresh_media_buttons_ui()
+            self._status_changed(
+                "Gói VIP Livestream tàng hình đã hết hạn — đã tắt chế độ ẩn."
+            )
+
+    def _on_clean_screenshot_clicked(self) -> None:
+        self._stealth_controller.set_screenshot_shield(True)
+        self._sync_capture_and_overlay_shield()
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        time.sleep(0.045)
+        try:
+            saved_path = save_clean_screenshot(self._region)
+            self._status_changed(f"Đã lưu ảnh sạch vào Downloads: {saved_path.name}")
+        except Exception as exc:
+            self._show_error(f"Không thể chụp ảnh sạch: {exc}")
+        finally:
+            self._stealth_controller.set_screenshot_shield(False)
+            self._sync_capture_and_overlay_shield()
+
+    def _on_clean_video_clicked(self) -> None:
+        if self._video_recorder.is_recording:
+            self._stop_clean_video_recording()
+            return
+        if not self._vip_manager.is_tier_active("video"):
+            self._open_vip_paywall("video", on_start=self._start_clean_video_recording)
+            return
+        self._start_clean_video_recording()
+
+    def _start_clean_video_recording(self) -> None:
+        if self._video_recorder.is_recording:
+            return
+        if not self._vip_manager.is_tier_active("video"):
+            self._show_error("Gói VIP Quay video chưa kích hoạt hoặc đã hết hạn.")
+            self._open_vip_paywall("video", on_start=self._start_clean_video_recording)
+            return
+        self._stealth_controller.set_recording_shield(True)
+        self._sync_capture_and_overlay_shield()
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        time.sleep(0.045)
+        try:
+            out_path = self._video_recorder.start(self._region)
+            self._sync_capture_and_overlay_shield()
+            self._video_clock_timer.start()
+            self._refresh_media_buttons_ui()
+            self._status_changed(f"Đang quay video sạch ẩn tool ({out_path.name})…")
+        except Exception as exc:
+            self._stealth_controller.set_recording_shield(False)
+            self._sync_capture_and_overlay_shield()
+            self._refresh_media_buttons_ui()
+            self._show_error(f"Không thể bắt đầu quay video: {exc}")
+
+    def _stop_clean_video_recording(self) -> None:
+        self._video_clock_timer.stop()
+        saved = self._video_recorder.stop()
+        self._stealth_controller.set_recording_shield(False)
+        self._sync_capture_and_overlay_shield()
+        self._refresh_media_buttons_ui()
+        if saved is not None:
+            self._status_changed(f"Đã lưu video sạch vào Downloads: {saved.name}")
+
+    def _tick_video_recording_timer(self) -> None:
+        if not self._video_recorder.is_recording:
+            self._video_clock_timer.stop()
+            self._refresh_media_buttons_ui()
+            return
+        secs = self._video_recorder.elapsed_seconds
+        mm, ss = divmod(secs, 60)
+        self.clean_video_button.setText(f"{mm:02d}:{ss:02d}")
+
+    def _on_stealth_live_clicked(self) -> None:
+        if self._stealth_controller.is_live_active:
+            self._stealth_controller.set_live_mode(False)
+            self._sync_capture_and_overlay_shield()
+            self._refresh_media_buttons_ui()
+            self._status_changed("Đã tắt Chế độ Livestream tàng hình")
+            return
+
+        if not self._vip_manager.is_tier_active("live"):
+            self._open_vip_paywall("live", on_start=self._prompt_and_enable_stealth_live)
+            return
+        self._prompt_and_enable_stealth_live()
+
+    def _prompt_and_enable_stealth_live(self) -> None:
+        if not self._vip_manager.is_tier_active("live"):
+            self._show_error("Gói VIP Livestream tàng hình chưa kích hoạt hoặc đã hết hạn.")
+            self._open_vip_paywall("live", on_start=self._prompt_and_enable_stealth_live)
+            return
+
+        stealth_supported = is_windows_stealth_supported()
+        if not stealth_supported:
+            warn = WindowsStealthDisclaimerDialog(get_windows_build_number(), self)
+            if warn.exec() != QDialog.DialogCode.Accepted:
+                return
+
+        hotkey_ok = self._stealth_controller.probe_or_register_hotkey()
+        if stealth_supported and not self._settings.value("live/skip_guide", False, type=bool):
+            guide_hotkey = (
+                self._stealth_controller.hotkey_label
+                if hotkey_ok
+                else "Không khả dụng (Alt+Q & Ctrl+Shift+H bị chiếm)"
+            )
+            guide = StealthLiveGuideDialog(guide_hotkey, self)
+            if not hotkey_ok and guide.layout() is not None:
+                conflict_banner = QLabel(
+                    "⚠ Cảnh báo: Phím tắt Alt+Q và Ctrl+Shift+H đang bị ứng dụng khác chiếm! "
+                    "Tính năng ẩn cửa sổ trên OBS vẫn hoạt động, nhưng phím ẩn khẩn cấp 0ms tạm thời không khả dụng.",
+                    guide,
+                )
+                conflict_banner.setWordWrap(True)
+                conflict_banner.setStyleSheet(
+                    "background: #2d1614; color: #ffd9d4; border: 1px solid #963b32; "
+                    "border-radius: 8px; padding: 8px 10px; font-size: 12px; font-weight: 650;"
+                )
+                guide.layout().insertWidget(
+                    max(0, guide.layout().count() - 1),
+                    conflict_banner,
+                )
+            self._stealth_controller.apply_affinity_to_widget(guide)
+            if guide.exec() != QDialog.DialogCode.Accepted:
+                self._stealth_controller.release_hotkey_if_inactive()
+                return
+            if guide.skip_next_time_cb.isChecked():
+                self._settings.setValue("live/skip_guide", True)
+
+        if not self._stealth_controller.set_live_mode(True):
+            self._stealth_controller.release_hotkey_if_inactive()
+            self._sync_capture_and_overlay_shield()
+            self._refresh_media_buttons_ui()
+            return
+        self._sync_capture_and_overlay_shield()
+        self._refresh_media_buttons_ui()
+        if self._stealth_controller.hotkey_registered:
+            self._status_changed(
+                f"Đã bật Livestream tàng hình · Phím ẩn/hiện khẩn cấp 0ms: {self._stealth_controller.hotkey_label}"
+            )
+        else:
+            self._status_changed(
+                "Đã bật Livestream tàng hình (Cảnh báo: Phím tắt Alt+Q và Ctrl+Shift+H đang bị ứng dụng khác chiếm!)"
+            )
+
+    def _on_live_mode_changed(self, _active: bool) -> None:
+        self._sync_capture_and_overlay_shield()
+        self._refresh_media_buttons_ui()
+
+    def _on_emergency_cloak_changed(self, cloaked: bool) -> None:
+        if not cloaked:
+            self._sync_overlay()
+
     def shutdown_for_quit(self) -> None:
         if self._shutdown_complete:
             return
         self._shutdown_complete = True
         self._force_quit = True
         self._hidden_to_tray = False
+        self._vip_expiry_timer.stop()
+        self._video_clock_timer.stop()
+        if self._video_recorder.is_recording:
+            try:
+                self._video_recorder.stop(timeout=15.0)
+            except TypeError:
+                self._video_recorder.stop()
+        self._stealth_controller.shutdown()
+        if hasattr(self._vip_manager, "shutdown"):
+            self._vip_manager.shutdown()
         if not self.isHidden():
             self._settings.setValue("windowGeometry", self.saveGeometry())
         self._sync_dispatch_timer.stop()
@@ -1655,6 +2138,10 @@ QFrame#updateBanner {
     background: #202819; border: 1px solid #53662f; border-radius: 10px;
 }
 QLabel#updateBannerText { color: #e9f2c8; font-size: 12px; font-weight: 600; }
+QFrame#fairPlayBanner {
+    background: #2d1614; border: 1px solid #963b32; border-radius: 10px;
+}
+QLabel#fairPlayBannerText { color: #ffd9d4; font-size: 12px; font-weight: 650; }
 QPlainTextEdit#releaseNotes {
     background: #0d100c; color: #e8ebe2; border: 1px solid #30372b;
     border-radius: 7px; padding: 8px; font-size: 12px;
@@ -1729,6 +2216,25 @@ QPushButton#accentButton:disabled { background: #2f332d; color: #7d8578; border-
 QPushButton#accentButton[running="true"] { background: #452623; color: #ffc5bf; border-color: #71403a; }
 QPushButton#accentButton[wrong="true"] { background: #b8332a; color: #ffffff; border-color: #e04f44; }
 QPushButton#accentButton[wrong="true"]:hover { background: #cf3d33; border-color: #ff6b61; }
+QPushButton#mediaToolButton {
+    background: #202619; color: #e9ece3; border: 1px solid #3b4729;
+    border-radius: 8px; padding: 0px 6px; font-size: 12px; font-weight: 750;
+}
+QPushButton#mediaToolButton:hover { background: #2b3421; border-color: #849e3d; }
+QPushButton#mediaToolButton[recording="true"] {
+    background: #3a1715; color: #ffd4cf; border: 1px solid #c9463d;
+    border-radius: 19px; padding: 0px 10px;
+}
+QPushButton#mediaToolButton[recording="true"]:hover {
+    background: #4a1d1a; border-color: #ff6359;
+}
+QPushButton#mediaToolButton[liveActive="true"] {
+    background: #3a1715; color: #ffd4cf; border: 1px solid #d94e45;
+    border-radius: 19px; padding: 0px 10px;
+}
+QPushButton#mediaToolButton[liveActive="true"]:hover {
+    background: #4a1d1a; border-color: #ff6b61;
+}
 QScrollBar:vertical { background: #0d100c; width: 7px; }
 QScrollBar::handle:vertical { background: #333b2e; border-radius: 3px; min-height: 30px; }
 QSlider::groove:horizontal {

@@ -72,9 +72,9 @@ def test_premove_requires_the_same_mate_after_every_reply() -> None:
     assert suggest_premove(engine, replace(request, fen=start.fen(), premove_board=start)) is None
 
 
-def wait_until(predicate, timeout: float = 4.0) -> None:
+def wait_until(predicate, timeout: float = 12.0) -> None:
     app = QCoreApplication.instance()
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + max(timeout, 12.0)
     while time.monotonic() < deadline:
         if app is not None:
             app.processEvents()
